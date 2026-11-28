@@ -274,11 +274,21 @@ def run_llm_runtime(bin_path, pkg_dir, wav_path, template_path, backend, max_new
         "--text-out", out_txt,
         "--verbose",
     ]
+    env = os.environ.copy()
     if backend == "npu":
-        cmd = ["sudo", "env", "NPU_PL_OK=1"] + cmd
+        env["NPU_PL_OK"] = "1"
+    if threads >= 4 and "RT_NOPREFETCH" not in env:
+        env["RT_NOPREFETCH"] = "1"
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if backend == "npu" and not is_root:
+        sudo_env = ["sudo", "env", "NPU_PL_OK=1"]
+        if "RT_NOPREFETCH" in env:
+            sudo_env.append(f"RT_NOPREFETCH={env['RT_NOPREFETCH']}")
+        cmd = sudo_env + cmd
 
     t0 = time.perf_counter()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     lines = []
     for line in proc.stdout:
         lines.append(line)
@@ -498,6 +508,12 @@ def main():
                     help="Run specific WAV(s): e.g. '16', '16_voiceassistant.wav', '15,16,18', or '15-20'")
     ap.add_argument("--limit", type=int, default=0, help="Run only first N wavs (0 = all)")
     ap.add_argument("--out-dir", default="ps_pl_compare")
+    ap.add_argument("--tts", choices=["none", "auto", "piper", "espeak"], default="none",
+                    help="Optional Speech-to-Speech WAV synthesis for Mode 2 answers (default: none)")
+    ap.add_argument("--piper-bin", default="", help="Optional explicit path to Piper binary")
+    ap.add_argument("--tts-model", default="", help="Optional explicit path to Piper .onnx model")
+    ap.add_argument("--warmup", choices=["auto", "on", "off"], default="auto",
+                    help="Pre-warm Mode 2 (PS+PL) Page Cache & CMA before timing (default: auto = on when >=2 WAVs)")
     args = ap.parse_args()
 
     if args.wav_dir:
@@ -578,6 +594,40 @@ def main():
         finally:
             prog1.stop()
 
+    # Optional one-time Mode 2 Cold-Start Warm-up (pre-warms Linux Page Cache & CMA)
+    m2_warmup_s = 0.0
+    do_warmup = (args.warmup == "on") or (args.warmup == "auto" and len(wav_files) >= 2)
+    if do_warmup:
+        warm_wf = wav_files[0]
+        for cand in wav_files:
+            if os.path.basename(cand).startswith("11"):
+                warm_wf = cand
+                break
+        warm_txt = os.path.join(args.out_dir, "_warmup_pl.txt")
+        warm_log = os.path.join(args.out_dir, "_warmup_pl.log")
+        print(
+            f"\n[Warm-up] Pre-warming Mode 2 (PS + PL) Page Cache & CMA on "
+            f"{os.path.basename(warm_wf)} (max_new=5)..."
+        )
+        t_w0 = time.perf_counter()
+        try:
+            run_llm_runtime(
+                bin_path, pkg_dir, warm_wf, tmpl_path, "npu", min(5, args.max_new), args.threads,
+                warm_txt, warm_log, progress=None,
+            )
+            m2_warmup_s = time.perf_counter() - t_w0
+            print(
+                f"[Warm-up DONE] Cold-Start warmup completed in {m2_warmup_s:.2f}s "
+                "(excluded from Steady-State metrics)"
+            )
+        finally:
+            for tmpf in (warm_txt, warm_log):
+                if os.path.exists(tmpf):
+                    try:
+                        os.remove(tmpf)
+                    except OSError:
+                        pass
+
     # Run Mode 2 (PS + PL)
     print("\n[Step 2/2] Running Mode 2: PS + PL (INT8 GEMM Accelerator on KR260)...")
     m2_results = []
@@ -598,6 +648,59 @@ def main():
             m2_results.append(r)
     finally:
         prog2.stop()
+
+    # Optional Stage 3: Offline TTS synthesis for Mode 2 (PS + PL) answers
+    # Uses persistent PiperSession (--json-input) when available to load ONNX only ONCE.
+    tts_results = [None] * len(wav_files)
+    tts_init_s = 0.0
+    if args.tts != "none":
+        try:
+            import run_s2s
+        except ImportError:
+            sys.path.insert(0, script_dir)
+            import run_s2s
+        print(f"\n[Step 3/3] Synthesizing Mode 2 answers to WAV (TTS={args.tts})...")
+        piper_sess = None
+        if args.tts in ("auto", "piper"):
+            p_bin, p_model = run_s2s.find_piper(args.kr260_dir, args.piper_bin, args.tts_model)
+            if p_bin and p_model and os.path.isfile(p_model):
+                try:
+                    piper_sess = run_s2s.PiperSession(
+                        kr260_dir=args.kr260_dir,
+                        piper_bin=args.piper_bin,
+                        tts_model=args.tts_model,
+                    )
+                    tts_init_s = piper_sess.init_s
+                    print(
+                        f"  [TTS Init] Loaded Piper ONNX ({piper_sess.model_name}) ONCE in "
+                        f"{tts_init_s:.2f}s (Cold-Start, persistent --json-input)"
+                    )
+                except Exception as exc:
+                    print(f"  [WARN] Persistent Piper session unavailable ({exc}); falling back to one-shot mode.")
+                    piper_sess = None
+        try:
+            for idx, wf in enumerate(wav_files):
+                base = os.path.splitext(os.path.basename(wf))[0]
+                ans_wav = os.path.join(args.out_dir, f"{base}_pl_answer.wav")
+                if piper_sess is not None:
+                    t_res = piper_sess.synthesize(m2_results[idx]["text"], ans_wav)
+                else:
+                    t_res = run_s2s.synthesize_wav(
+                        m2_results[idx]["text"], ans_wav,
+                        engine=args.tts, kr260_dir=args.kr260_dir,
+                        piper_bin=args.piper_bin, tts_model=args.tts_model,
+                    )
+                tts_results[idx] = t_res
+                wi = t_res["wav_info"]
+                rtf = t_res["tts_s"] / wi["duration_s"] if wi["duration_s"] > 0 else 0.0
+                print(
+                    f"  [TTS {idx+1}/{len(wav_files)}] {base}_pl_answer.wav "
+                    f"({t_res['engine']} | {t_res['tts_s']:.2f}s | audio {wi['duration_s']:.2f}s | "
+                    f"RTF {rtf:.2f} | {wi['size_bytes']/1024:.1f} KB)"
+                )
+        finally:
+            if piper_sess is not None:
+                piper_sess.close()
 
     # Print per-WAV Q&A Comparison in English
     print("\n" + "=" * 80)
@@ -620,7 +723,7 @@ def main():
         print(f"Answer (Mode 2 - PS + PL): {r2['text']}")
         print("-----")
 
-        rows.append({
+        row_entry = {
             "wav": name,
             "question": q,
             "m1": r1,
@@ -630,7 +733,21 @@ def main():
             "char_sim_pct": csim,
             "wer_pct": wer,
             "tok_diff": tok_diff,
-        })
+        }
+        if tts_results[i] is not None:
+            tr = tts_results[i]
+            aud_dur = tr["wav_info"]["duration_s"]
+            row_entry["tts"] = {
+                "engine": tr["engine"],
+                "model": tr["model"],
+                "tts_s": tr["tts_s"],
+                "audio_dur_s": aud_dur,
+                "rtf": (tr["tts_s"] / aud_dur) if aud_dur > 0 else 0.0,
+                "persistent": bool(tr.get("persistent", False)),
+                "tts_init_s": tts_init_s if i == 0 else 0.0,
+                "wav_path": tr["wav_info"]["path"],
+            }
+        rows.append(row_entry)
 
     # Print Performance & Deviation Table
     print("\n" + "=" * 154)
@@ -673,6 +790,8 @@ def main():
 
     print("\nSUMMARY METRICS:")
     print(f"  Total WAV files processed       : {n}")
+    if m2_warmup_s > 0:
+        print(f"  Mode 2 Cold-Start Warm-up (1x)  : {m2_warmup_s:.2f} s (excluded from Steady-State)")
     print(f"  Mode 1 (100% PS) Total Time     : {tot_m1:.2f} s (Avg {avg_m1_tot:.2f} s/wav)")
     print(f"  Mode 2 (PS + PL) Total Time     : {tot_m2:.2f} s (Avg {avg_m2_tot:.2f} s/wav)")
     print(f"  Overall End-to-End Speedup      : {overall_speedup:.2f}x faster (PS+PL vs 100% PS)")
@@ -681,6 +800,16 @@ def main():
     print(f"  Avg Answer Word Similarity      : {avg_wsim:.2f}%")
     print(f"  Avg Answer Char Similarity      : {avg_csim:.2f}%")
     print(f"  Avg Word Error Rate (WER)       : {avg_wer:.2f}%")
+    if args.tts != "none":
+        tot_tts = sum(r["tts"]["tts_s"] for r in rows if "tts" in r)
+        tot_aud = sum(r["tts"]["audio_dur_s"] for r in rows if "tts" in r)
+        avg_tts = tot_tts / n
+        avg_aud = tot_aud / n
+        overall_rtf = (tot_tts / tot_aud) if tot_aud > 0 else 0.0
+        if tts_init_s > 0:
+            print(f"  TTS Cold-Start Init (1-time)    : {tts_init_s:.2f} s (Piper persistent --json-input)")
+        print(f"  Avg TTS Steady-State Time (PS)  : {avg_tts:.2f} s/wav (Avg Audio {avg_aud:.2f} s | RTF {overall_rtf:.3f})")
+        print(f"  Avg Full S2S Latency (M2 + TTS) : {avg_m2_tot + avg_tts:.2f} s/wav")
 
     report_path = os.path.join(args.out_dir, "pspl_compare_report.json")
     with open(report_path, "w", encoding="utf-8") as f:

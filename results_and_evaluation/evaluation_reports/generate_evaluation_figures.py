@@ -43,9 +43,12 @@ plt.rcParams.update({
     "savefig.bbox": "tight",
 })
 
-ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-PSPL_JSON = os.path.join(ROOT_DIR, "compare_result", "int8_ps_pl_compare", "pspl_compare_report.json")
-FP32_JSON = os.path.join(ROOT_DIR, "compare_result", "fp32_vs_kr260_int8_report.json")
+RESULT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT_DIR = os.path.abspath(os.path.join(RESULT_DIR, ".."))
+PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "ps_pl_compare", "pspl_compare_report.json")
+if not os.path.isfile(PSPL_JSON):
+    PSPL_JSON = os.path.join(RESULT_DIR, "compare_result", "int8_ps_pl_compare", "pspl_compare_report.json")
+FP32_JSON = os.path.join(RESULT_DIR, "compare_result", "fp32_vs_kr260_int8_report.json")
 GEMM_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "report_all.json")
 QUIZ_JSON = os.path.join(ROOT_DIR, "Notebook", "qint8_report_quality_colab", "quiz_report.json")
 OUT_DIR = os.path.join(os.path.dirname(__file__), "figures")
@@ -119,7 +122,7 @@ def plot_fig1_e2e_speedup(pspl_data):
     ax2.axvline(13.5, color="#333333", linestyle="-.", linewidth=1.2, alpha=0.8)
     bars_sp = ax2.bar(x, speedups, width=0.52, color="#55A868", alpha=0.85, edgecolor="black", linewidth=0.6, label="Per-WAV End-to-End Speedup (x)")
     avg_sp = sum(m1_tot) / sum(m2_tot)
-    ax2.axhline(avg_sp, color="#C44E52", linestyle="--", linewidth=1.8, label=f"Overall Aggregate Speedup: {avg_sp:.2f}x (6445.3s -> 534.2s)")
+    ax2.axhline(avg_sp, color="#C44E52", linestyle="--", linewidth=1.8, label=f"Overall Aggregate Speedup: {avg_sp:.2f}x ({sum(m1_tot):.1f}s -> {sum(m2_tot):.1f}s)")
 
     for idx, (b, sp, tok) in enumerate(zip(bars_sp, speedups, tokens)):
         ax2.annotate(
@@ -197,7 +200,7 @@ def plot_fig2_phase_and_runtime_breakdown(pspl_data):
         wedgeprops=dict(width=0.48, edgecolor="black", linewidth=0.8),
         textprops=dict(fontsize=8.2, fontweight="bold")
     )
-    ax2.text(0, 0, f"Mode 2 Total\n534.20 s\n(26.71 s/wav)", ha="center", va="center", fontsize=9, fontweight="bold")
+    ax2.text(0, 0, f"Mode 2 Total\n{m2_tot:.2f} s\n({m2_tot/len(pspl_data):.2f} s/wav)", ha="center", va="center", fontsize=9, fontweight="bold")
     ax2.set_title("(b) Mode 2 (PS + PL) Time Breakdown")
 
     # Panel C: Original 14 vs Unseen 6 OOD Speedup by Phase
