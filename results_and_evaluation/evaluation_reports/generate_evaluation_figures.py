@@ -45,7 +45,9 @@ plt.rcParams.update({
 
 RESULT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ROOT_DIR = os.path.abspath(os.path.join(RESULT_DIR, ".."))
-PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "ps_pl_compare", "pspl_compare_report.json")
+PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "bench_full20_v2", "pspl_compare_report.json")
+if not os.path.isfile(PSPL_JSON):
+    PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "ps_pl_compare", "pspl_compare_report.json")
 if not os.path.isfile(PSPL_JSON):
     PSPL_JSON = os.path.join(RESULT_DIR, "compare_result", "int8_ps_pl_compare", "pspl_compare_report.json")
 FP32_JSON = os.path.join(RESULT_DIR, "compare_result", "fp32_vs_kr260_int8_report.json")

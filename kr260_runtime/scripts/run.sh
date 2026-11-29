@@ -3,7 +3,7 @@
 BITFILE="gemm_system_wrapper.bit"
 
 echo "=========================================="
-echo "   KV260 FPGA Bitstream Loader"
+echo "   KR260 FPGA Bitstream Loader"
 echo "=========================================="
 echo "Bitstream: $BITFILE"
 

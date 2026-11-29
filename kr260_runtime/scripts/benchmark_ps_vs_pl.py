@@ -131,6 +131,8 @@ def parse_llm_runtime_log(log_text, backend="npu"):
         "tokens": 0,
         "tok_per_s": 0.0,
         "ms_per_tok": 0.0,
+        "spec_accepted": 0,
+        "spec_drafted": 0,
         "text": "",
     }
     m = re.search(r"\[pkg\].*doc manifest\s+([0-9.]+)\s+s", log_text)
@@ -172,6 +174,11 @@ def parse_llm_runtime_log(log_text, backend="npu"):
         if res["tokens"] > 0:
             res["ms_per_tok"] = 1000.0 * res["decode_s"] / res["tokens"]
 
+    m_sp = re.search(r"SPEC:\s+k=\d+\s+\|\s+accepted\s+(\d+)/(\d+)", log_text)
+    if m_sp:
+        res["spec_accepted"] = int(m_sp.group(1))
+        res["spec_drafted"] = int(m_sp.group(2))
+
     dec_pl_wall_ms = 0.0
     dec_pl_hw_ms = 0.0
     m = re.search(r"PL wall\s+([0-9.]+)\s+ms/token\s*\(phan cung\s+([0-9.]+)\s+ms/token", log_text)
@@ -211,18 +218,21 @@ class LiveProgress:
         self.t0 = time.perf_counter()
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._is_tty = hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._spin = "|/-\\"
         self._tick = 0
 
     def start(self):
-        self._thread.start()
+        if self._is_tty:
+            self._thread.start()
 
     def stop(self):
         self._stop.set()
-        self._thread.join(timeout=1.0)
-        sys.stdout.write("\r\033[K")
-        sys.stdout.flush()
+        if self._is_tty:
+            self._thread.join(timeout=1.0)
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
 
     def update(self, idx=None, wav_name=None, phase=None, reset_timer=False):
         with self._lock:
@@ -238,7 +248,8 @@ class LiveProgress:
     def finish_wav(self, wav_name, summary_str):
         with self._lock:
             dt = time.perf_counter() - self.t0
-            sys.stdout.write("\r\033[K")
+            if self._is_tty:
+                sys.stdout.write("\r\033[K")
             print(f"[{self.mode_label}] [{self.idx}/{self.total_wavs}] {wav_name} DONE in {dt:.2f}s | {summary_str}")
             sys.stdout.flush()
 
@@ -262,7 +273,8 @@ class LiveProgress:
             self._render()
 
 
-def run_llm_runtime(bin_path, pkg_dir, wav_path, template_path, backend, max_new, threads, out_txt, out_log, progress=None):
+def run_llm_runtime(bin_path, pkg_dir, wav_path, template_path, backend, max_new, threads, out_txt, out_log,
+                    progress=None, spec_k=0, max_m=256, poll_us=0):
     cmd = [
         bin_path,
         "--pkg", pkg_dir,
@@ -271,9 +283,14 @@ def run_llm_runtime(bin_path, pkg_dir, wav_path, template_path, backend, max_new
         "--backend", backend,
         "--max-new", str(max_new),
         "--threads", str(threads),
+        "--max-m", str(max_m),
         "--text-out", out_txt,
         "--verbose",
     ]
+    if spec_k > 0:
+        cmd += ["--spec-k", str(spec_k)]
+    if poll_us > 0:
+        cmd += ["--poll-us", str(poll_us)]
     env = os.environ.copy()
     if backend == "npu":
         env["NPU_PL_OK"] = "1"
@@ -303,7 +320,7 @@ def run_llm_runtime(bin_path, pkg_dir, wav_path, template_path, backend, max_new
             elif line.startswith("[prefill]"):
                 progress.update(phase=f"Decoding 0/{max_new}")
             elif line.strip().startswith("token "):
-                m = re.search(r"token\s+(\d+)\s+->", line)
+                m = re.search(r"token\s+(\d+)", line)
                 if m:
                     progress.update(phase=f"Decoding {int(m.group(1)) + 1}/{max_new}")
     rc = proc.wait()
@@ -514,6 +531,16 @@ def main():
     ap.add_argument("--tts-model", default="", help="Optional explicit path to Piper .onnx model")
     ap.add_argument("--warmup", choices=["auto", "on", "off"], default="auto",
                     help="Pre-warm Mode 2 (PS+PL) Page Cache & CMA before timing (default: auto = on when >=2 WAVs)")
+    ap.add_argument("--spec-k", type=int, default=0,
+                    help="Prompt-Lookup Speculative Decoding draft length for Mode 2 (0=off, 4..12 recommended)")
+    ap.add_argument("--max-m", type=int, default=256,
+                    help="Max M tile rows per PL call (default: 256 matching RTL M_BLK=256)")
+    ap.add_argument("--poll-us", type=int, default=0,
+                    help="PL wait poll sleep microseconds (0=spin, >0 frees ARM cores)")
+    ap.add_argument("--serve", dest="serve", action="store_true", default=True,
+                    help="Keep Mode 2 weights pinned once in CMA via --serve for >=2 WAVs (default: ON)")
+    ap.add_argument("--no-serve", dest="serve", action="store_false",
+                    help="Spawn a fresh Mode 2 process per WAV (reloads CMA every WAV)")
     args = ap.parse_args()
 
     if args.wav_dir:
@@ -594,60 +621,138 @@ def main():
         finally:
             prog1.stop()
 
-    # Optional one-time Mode 2 Cold-Start Warm-up (pre-warms Linux Page Cache & CMA)
+    # Run Mode 2 (PS + PL) — use persistent --serve daemon when >=2 WAVs to pin CMA ONCE (0 fragmentation, saves ~50s)
+    m2_init_s = 0.0
     m2_warmup_s = 0.0
     do_warmup = (args.warmup == "on") or (args.warmup == "auto" and len(wav_files) >= 2)
-    if do_warmup:
-        warm_wf = wav_files[0]
-        for cand in wav_files:
-            if os.path.basename(cand).startswith("11"):
-                warm_wf = cand
-                break
-        warm_txt = os.path.join(args.out_dir, "_warmup_pl.txt")
-        warm_log = os.path.join(args.out_dir, "_warmup_pl.log")
-        print(
-            f"\n[Warm-up] Pre-warming Mode 2 (PS + PL) Page Cache & CMA on "
-            f"{os.path.basename(warm_wf)} (max_new=5)..."
-        )
-        t_w0 = time.perf_counter()
-        try:
-            run_llm_runtime(
-                bin_path, pkg_dir, warm_wf, tmpl_path, "npu", min(5, args.max_new), args.threads,
-                warm_txt, warm_log, progress=None,
-            )
-            m2_warmup_s = time.perf_counter() - t_w0
-            print(
-                f"[Warm-up DONE] Cold-Start warmup completed in {m2_warmup_s:.2f}s "
-                "(excluded from Steady-State metrics)"
-            )
-        finally:
-            for tmpf in (warm_txt, warm_log):
-                if os.path.exists(tmpf):
-                    try:
-                        os.remove(tmpf)
-                    except OSError:
-                        pass
-
-    # Run Mode 2 (PS + PL)
-    print("\n[Step 2/2] Running Mode 2: PS + PL (INT8 GEMM Accelerator on KR260)...")
+    use_m2_serve = args.serve and (len(wav_files) >= 2)
     m2_results = []
-    prog2 = LiveProgress("Mode 2: PS + PL", len(wav_files))
-    prog2.start()
-    try:
-        for idx, wf in enumerate(wav_files, 1):
-            wname = os.path.basename(wf)
-            base = os.path.splitext(wname)[0]
-            prog2.update(idx=idx, wav_name=wname, phase="Starting...", reset_timer=True)
-            r = run_llm_runtime(
-                bin_path, pkg_dir, wf, tmpl_path, "npu", args.max_new, args.threads,
-                os.path.join(args.out_dir, f"{base}_pl.txt"),
-                os.path.join(args.out_dir, f"{base}_pl.log"),
-                progress=prog2,
+
+    if use_m2_serve:
+        try:
+            import run_s2s
+        except ImportError:
+            sys.path.insert(0, script_dir)
+            import run_s2s
+        print("\n[Step 2/2] Running Mode 2: PS + PL (Persistent --serve INT8 GEMM Accelerator on KR260)...")
+        llm_sess = run_s2s.LlmSession(
+            bin_path, pkg_dir, tmpl_path, backend="npu", threads=args.threads,
+            max_new=args.max_new, spec_k=args.spec_k, max_m=args.max_m,
+            poll_us=args.poll_us, stream_text=False, verbose=True,
+        )
+        m2_init_s = llm_sess.init_s
+        print(f"  [Mode 2 Init] Pinned CMA weights ONCE in {m2_init_s:.2f}s (--serve)")
+        try:
+            if do_warmup:
+                warm_wf = wav_files[0]
+                for cand in wav_files:
+                    if os.path.basename(cand).startswith("11"):
+                        warm_wf = cand
+                        break
+                warm_txt = os.path.join(args.out_dir, "_warmup_pl.txt")
+                print(f"  [Warm-up] Pre-warming Encoder Page Cache inside --serve on {os.path.basename(warm_wf)}...")
+                t_w0 = time.perf_counter()
+                try:
+                    llm_sess.run_wav(warm_wf, warm_txt)
+                    m2_warmup_s = time.perf_counter() - t_w0
+                    print(f"  [Warm-up DONE] completed in {m2_warmup_s:.2f}s (excluded from Steady-State metrics)")
+                finally:
+                    if os.path.exists(warm_txt):
+                        try:
+                            os.remove(warm_txt)
+                        except OSError:
+                            pass
+
+            prog2 = LiveProgress("Mode 2: PS + PL", len(wav_files))
+            prog2.start()
+            try:
+                for idx, wf in enumerate(wav_files, 1):
+                    wname = os.path.basename(wf)
+                    base = os.path.splitext(wname)[0]
+                    out_txt = os.path.join(args.out_dir, f"{base}_pl.txt")
+                    out_log = os.path.join(args.out_dir, f"{base}_pl.log")
+                    prog2.update(idx=idx, wav_name=wname, phase="Audio Encoding", reset_timer=True)
+
+                    def _on_line(line):
+                        if line.startswith("[encoder]"):
+                            prog2.update(phase="Prefill")
+                        elif line.startswith("[prefill]"):
+                            prog2.update(phase=f"Decoding 0/{args.max_new}")
+                        elif line.strip().startswith("token "):
+                            m = re.search(r"token\s+(\d+)", line)
+                            if m:
+                                prog2.update(phase=f"Decoding {int(m.group(1)) + 1}/{args.max_new}")
+
+                    t_u0 = time.perf_counter()
+                    full_out = llm_sess.run_wav(wf, out_txt, on_line=_on_line)
+                    wall_s = time.perf_counter() - t_u0
+                    with open(out_log, "w", encoding="utf-8") as fl:
+                        fl.write(full_out)
+                    r = parse_llm_runtime_log(full_out, backend="npu")
+                    if idx == 1:
+                        r["load_s"] = llm_sess.init_s
+                    if os.path.exists(out_txt):
+                        with open(out_txt, "r", encoding="utf-8") as ft:
+                            txt = " ".join(ft.read().strip().split())
+                            if txt:
+                                r["text"] = txt
+                    r["wall_s"] = wall_s
+                    prog2.finish_wav(wname, f"{r['tokens']} tokens | {r['tok_per_s']:.2f} tok/s | total {r['total_s']:.2f}s")
+                    m2_results.append(r)
+            finally:
+                prog2.stop()
+        finally:
+            llm_sess.close()
+    else:
+        if do_warmup:
+            warm_wf = wav_files[0]
+            for cand in wav_files:
+                if os.path.basename(cand).startswith("11"):
+                    warm_wf = cand
+                    break
+            warm_txt = os.path.join(args.out_dir, "_warmup_pl.txt")
+            warm_log = os.path.join(args.out_dir, "_warmup_pl.log")
+            print(
+                f"\n[Warm-up] Pre-warming Mode 2 (PS + PL) Page Cache & CMA on "
+                f"{os.path.basename(warm_wf)} (max_new=5)..."
             )
-            prog2.finish_wav(wname, f"{r['tokens']} tokens | {r['tok_per_s']:.2f} tok/s | total {r['total_s']:.2f}s")
-            m2_results.append(r)
-    finally:
-        prog2.stop()
+            t_w0 = time.perf_counter()
+            try:
+                run_llm_runtime(
+                    bin_path, pkg_dir, warm_wf, tmpl_path, "npu", min(5, args.max_new), args.threads,
+                    warm_txt, warm_log, progress=None,
+                )
+                m2_warmup_s = time.perf_counter() - t_w0
+                print(
+                    f"[Warm-up DONE] Cold-Start warmup completed in {m2_warmup_s:.2f}s "
+                    "(excluded from Steady-State metrics)"
+                )
+            finally:
+                for tmpf in (warm_txt, warm_log):
+                    if os.path.exists(tmpf):
+                        try:
+                            os.remove(tmpf)
+                        except OSError:
+                            pass
+
+        print("\n[Step 2/2] Running Mode 2: PS + PL (INT8 GEMM Accelerator on KR260)...")
+        prog2 = LiveProgress("Mode 2: PS + PL", len(wav_files))
+        prog2.start()
+        try:
+            for idx, wf in enumerate(wav_files, 1):
+                wname = os.path.basename(wf)
+                base = os.path.splitext(wname)[0]
+                prog2.update(idx=idx, wav_name=wname, phase="Starting...", reset_timer=True)
+                r = run_llm_runtime(
+                    bin_path, pkg_dir, wf, tmpl_path, "npu", args.max_new, args.threads,
+                    os.path.join(args.out_dir, f"{base}_pl.txt"),
+                    os.path.join(args.out_dir, f"{base}_pl.log"),
+                    progress=prog2, spec_k=args.spec_k, max_m=args.max_m, poll_us=args.poll_us,
+                )
+                prog2.finish_wav(wname, f"{r['tokens']} tokens | {r['tok_per_s']:.2f} tok/s | total {r['total_s']:.2f}s")
+                m2_results.append(r)
+        finally:
+            prog2.stop()
 
     # Optional Stage 3: Offline TTS synthesis for Mode 2 (PS + PL) answers
     # Uses persistent PiperSession (--json-input) when available to load ONNX only ONCE.
@@ -669,6 +774,7 @@ def main():
                         kr260_dir=args.kr260_dir,
                         piper_bin=args.piper_bin,
                         tts_model=args.tts_model,
+                        threads=0,
                     )
                     tts_init_s = piper_sess.init_s
                     print(
@@ -790,12 +896,19 @@ def main():
 
     print("\nSUMMARY METRICS:")
     print(f"  Total WAV files processed       : {n}")
+    if m2_init_s > 0:
+        print(f"  Mode 2 Cold-Start CMA Init (1x) : {m2_init_s:.2f} s (--serve, pinned once)")
     if m2_warmup_s > 0:
         print(f"  Mode 2 Cold-Start Warm-up (1x)  : {m2_warmup_s:.2f} s (excluded from Steady-State)")
     print(f"  Mode 1 (100% PS) Total Time     : {tot_m1:.2f} s (Avg {avg_m1_tot:.2f} s/wav)")
     print(f"  Mode 2 (PS + PL) Total Time     : {tot_m2:.2f} s (Avg {avg_m2_tot:.2f} s/wav)")
     print(f"  Overall End-to-End Speedup      : {overall_speedup:.2f}x faster (PS+PL vs 100% PS)")
     print(f"  Avg Decode Speed (Mode 1 vs 2)  : {avg_m1_tps:.2f} tok/s vs {avg_m2_tps:.2f} tok/s")
+    tot_spec_dr = sum(r["m2"].get("spec_drafted", 0) for r in rows)
+    tot_spec_ac = sum(r["m2"].get("spec_accepted", 0) for r in rows)
+    if args.spec_k > 0 or tot_spec_dr > 0:
+        acc_pct = (100.0 * tot_spec_ac / tot_spec_dr) if tot_spec_dr > 0 else 0.0
+        print(f"  Speculative Decoding (k={args.spec_k:<2d})     : accepted {tot_spec_ac}/{tot_spec_dr} drafted ({acc_pct:.1f}%)")
     print(f"  Avg Mode 2 Data Transfer Time   : {avg_xfer:.2f} s/wav")
     print(f"  Avg Answer Word Similarity      : {avg_wsim:.2f}%")
     print(f"  Avg Answer Char Similarity      : {avg_csim:.2f}%")

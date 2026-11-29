@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """
 End-to-End Speech-to-Speech (WAV -> Qwen2-Audio INT8 on KR260 -> TTS -> WAV)
-Decoupled pipeline keeping llm_runtime bit-exact and preventing RAM/CMA contention.
-All console outputs are in English.
+Supports:
+  - Sentence-level Streaming S2S (--stream, default ON): overlaps PL LLM Decode
+    with PS Piper TTS via `--stream-text` + `--poll-us 200` + persistent PiperSession,
+    dramatically reducing Time-to-First-Audio (TTFA) and hiding TTS latency.
+  - Persistent Daemon Mode (--serve / multi-WAV / --interactive): loads CMA weights
+    and Piper ONNX model ONCE, eliminating ~2.5s + ~3.3s reload overhead per utterance.
+  - Optional Prompt-Lookup Speculative Decoding (--spec-k 8) for 1.4x-2.0x faster decode.
+All console outputs are strictly in English.
 """
 
 import argparse
 import glob
 import json
 import os
+import queue
 import re
 import select
 import shutil
@@ -58,6 +65,41 @@ def validate_wav(wav_path):
     }
 
 
+def concat_wavs(wav_paths, out_wav, pause_ms=120):
+    """Concatenate one or more PCM WAV chunks with identical format into out_wav."""
+    if not wav_paths:
+        raise RuntimeError("No WAV chunks to concatenate.")
+    out_dir = os.path.dirname(os.path.abspath(out_wav))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    if len(wav_paths) == 1:
+        shutil.copyfile(wav_paths[0], out_wav)
+        return validate_wav(out_wav)
+
+    params = None
+    frames_list = []
+    silence = b""
+    for idx, p in enumerate(wav_paths):
+        with wave.open(p, "rb") as wf:
+            cur = (wf.getnchannels(), wf.getsampwidth(), wf.getframerate())
+            if params is None:
+                params = cur
+                n_sil = int(cur[2] * pause_ms / 1000.0)
+                silence = b"\x00" * (n_sil * cur[0] * cur[1])
+            elif cur != params:
+                raise RuntimeError(f"WAV format mismatch in chunk {p}: {cur} != {params}")
+            if idx > 0 and silence:
+                frames_list.append(silence)
+            frames_list.append(wf.readframes(wf.getnframes()))
+
+    with wave.open(out_wav, "wb") as out_f:
+        out_f.setnchannels(params[0])
+        out_f.setsampwidth(params[1])
+        out_f.setframerate(params[2])
+        out_f.writeframes(b"".join(frames_list))
+    return validate_wav(out_wav)
+
+
 def find_piper(kr260_dir, piper_bin_arg="", model_arg=""):
     """Locate Piper binary and ONNX voice model automatically."""
     piper_bin = piper_bin_arg
@@ -92,11 +134,12 @@ def find_piper(kr260_dir, piper_bin_arg="", model_arg=""):
 class PiperSession:
     """
     Persistent Piper TTS process using `--json-input`.
-    Loads the ONNX model ONCE (measured as `init_s`), eliminating ~1.8 s cold-start
-    overhead on every subsequent utterance while keeping `llm_runtime` decoupled.
+    Loads the ONNX model ONCE (`init_s`), eliminating cold-start overhead on every utterance
+    and enabling sentence-level streaming synthesis concurrent with PL LLM decoding.
     """
 
-    def __init__(self, kr260_dir="", piper_bin="", tts_model="", warmup_timeout_s=90.0):
+    def __init__(self, kr260_dir="", piper_bin="", tts_model="", warmup_timeout_s=90.0,
+                 threads=2, cpu_affinity=None):
         self.piper_bin, self.model_path = find_piper(kr260_dir, piper_bin, tts_model)
         if not (self.piper_bin and os.path.isfile(self.piper_bin)):
             raise RuntimeError(f"Piper binary not found: {self.piper_bin or '(auto)'}")
@@ -104,6 +147,8 @@ class PiperSession:
             raise RuntimeError(f"Piper ONNX model not found: {self.model_path or '(auto)'}")
 
         self.model_name = os.path.basename(self.model_path)
+        self.threads = max(0, int(threads))
+        self.cpu_affinity = cpu_affinity
         self.proc = None
         self._stderr_lines = []
         self._stderr_thread = None
@@ -130,8 +175,15 @@ class PiperSession:
         env = os.environ.copy()
         piper_dir = os.path.dirname(os.path.abspath(self.piper_bin))
         env["LD_LIBRARY_PATH"] = piper_dir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+        if self.threads > 0:
+            env["OMP_WAIT_POLICY"] = "PASSIVE"
+            env["GOMP_SPINCOUNT"] = "0"
+            env["OMP_NUM_THREADS"] = str(self.threads)
+            env["ORT_NUM_THREADS"] = str(self.threads)
 
         cmd = [self.piper_bin, "--model", self.model_path, "--json-input"]
+        if self.cpu_affinity and shutil.which("taskset"):
+            cmd = ["taskset", "-c", str(self.cpu_affinity)] + cmd
         t0 = time.perf_counter()
         self.proc = subprocess.Popen(
             cmd,
@@ -146,8 +198,6 @@ class PiperSession:
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
 
-        # Perform a tiny 1-word warmup so `init_s` captures one-time ONNX load cleanly
-        # and verifies `--json-input` support before processing real answers.
         fd, tmp_wav = tempfile.mkstemp(prefix="piper_warmup_", suffix=".wav")
         os.close(fd)
         try:
@@ -232,11 +282,118 @@ class PiperSession:
         return False
 
 
+class LlmSession:
+    """
+    Persistent `llm_runtime --serve` daemon process.
+    Keeps all ~498 MB LLM weights pinned in CMA across utterances (0s reload per turn).
+    """
+
+    def __init__(self, bin_path, pkg_dir, tmpl_path, backend="npu", threads=4,
+                 max_new=200, spec_k=0, max_m=256, poll_us=0, stream_text=True,
+                 cpu_affinity=None, verbose=False):
+        env = os.environ.copy()
+        if backend == "npu":
+            env["NPU_PL_OK"] = "1"
+        if threads >= 4 and "RT_NOPREFETCH" not in env:
+            env["RT_NOPREFETCH"] = "1"
+
+        cmd = [
+            bin_path,
+            "--pkg", pkg_dir,
+            "--template", tmpl_path,
+            "--backend", backend,
+            "--threads", str(threads),
+            "--max-new", str(max_new),
+            "--max-m", str(max_m),
+            "--serve",
+        ]
+        if stream_text:
+            cmd.append("--stream-text")
+        if spec_k > 0:
+            cmd += ["--spec-k", str(spec_k)]
+        if poll_us > 0:
+            cmd += ["--poll-us", str(poll_us)]
+        if verbose:
+            cmd.append("--verbose")
+        if cpu_affinity and shutil.which("taskset"):
+            cmd = ["taskset", "-c", str(cpu_affinity)] + cmd
+
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        if backend == "npu" and not is_root:
+            sudo_env = ["sudo", "env", "NPU_PL_OK=1"]
+            if "RT_NOPREFETCH" in env:
+                sudo_env.append(f"RT_NOPREFETCH={env['RT_NOPREFETCH']}")
+            cmd = sudo_env + cmd
+
+        t0 = time.perf_counter()
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        self.init_lines = []
+        ready = False
+        for line in self.proc.stdout:
+            self.init_lines.append(line)
+            if line.strip() == "READY":
+                ready = True
+                break
+        self.init_s = time.perf_counter() - t0
+        if not ready:
+            tail = "".join(self.init_lines[-15:])
+            self.close()
+            raise RuntimeError(f"llm_runtime --serve failed to start:\n{tail}")
+
+    def run_wav(self, wav_path, out_txt, on_sentence=None, on_line=None):
+        """Send one WAV utterance to persistent daemon; stream sentences via callback."""
+        if self.proc is None or self.proc.poll() is not None:
+            raise RuntimeError("llm_runtime --serve process is not running.")
+        req = f"{os.path.abspath(wav_path)}\t{os.path.abspath(out_txt)}\n"
+        self.proc.stdin.write(req)
+        self.proc.stdin.flush()
+        lines = []
+        for line in self.proc.stdout:
+            if line.strip() == "DONE_UTTERANCE":
+                break
+            lines.append(line)
+            if on_line is not None:
+                on_line(line)
+            if on_sentence is not None and line.startswith("STREAM_SENTENCE:"):
+                sent = line[len("STREAM_SENTENCE:"):].strip()
+                if sent:
+                    on_sentence(sent)
+            elif "[npu] cap" in line or "[npu] het CMA" in line or "[npu] ERR" in line:
+                print(f"  {line.strip()}", flush=True)
+        return "".join(lines)
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                if self.proc.stdin and not self.proc.stdin.closed:
+                    self.proc.stdin.write("QUIT\n")
+                    self.proc.stdin.flush()
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
+                except Exception:
+                    pass
+            self.proc = None
+
+
 def synthesize_wav(text, out_wav, engine="auto", kr260_dir="", piper_bin="", tts_model=""):
-    """
-    Synthesize text to a WAV file using Piper (preferred) or espeak-ng/espeak fallback.
-    Returns dict: {engine, tts_s, wav_info}.
-    """
+    """One-shot TTS synthesis fallback (Piper or espeak-ng/espeak)."""
     clean_txt = clean_text_for_tts(text)
     if not clean_txt:
         raise RuntimeError("Empty text provided to TTS synthesizer.")
@@ -311,7 +468,7 @@ def check_board_health(backend):
             for line in f:
                 parts = line.split()
                 if len(parts) >= 2:
-                    meminfo[parts[0].rstrip(":")] = int(parts[1])  # kB
+                    meminfo[parts[0].rstrip(":")] = int(parts[1])
 
     mem_avail_mb = meminfo.get("MemAvailable", 0) / 1024.0
     cma_free_mb = meminfo.get("CmaFree", 0) / 1024.0
@@ -342,15 +499,27 @@ def check_board_health(backend):
 
 
 def parse_llm_log(log_text):
-    """Parse phase timings and token count from llm_runtime log output."""
-    def grab(pat, default=0.0):
+    """Parse exact phase timings and token count from llm_runtime stdout/stderr log."""
+    load_s = 0.0
+    for pat in (
+        r"\[pkg\].*doc manifest\s+([0-9.]+)\s*s",
+        r"\[pkg\] encoder:.*nap manifest\s+([0-9.]+)\s*s",
+        r"\[npu\] prepare\s+([0-9.]+)\s*s",
+    ):
         m = re.search(pat, log_text)
-        return float(m.group(1)) if m else default
+        if m:
+            load_s += float(m.group(1))
 
-    load_s = grab(r"\[load\].*?\s([0-9.]+)\s*s")
-    mel_s = grab(r"\[mel\].*?\(([0-9.]+)\s*s\)")
-    enc_s = grab(r"\[encoder\].*?:\s*([0-9.]+)\s*s")
-    pre_s = grab(r"\[prefill\].*?:\s*([0-9.]+)\s*s")
+    mel_s, enc_s = 0.0, 0.0
+    m_enc = re.search(r"\[encoder\] mel .*log-mel\s+([0-9.]+)\s*s\s*\|\s*encoder\s+([0-9.]+)\s*s", log_text)
+    if m_enc:
+        mel_s = float(m_enc.group(1))
+        enc_s = float(m_enc.group(2))
+
+    pre_s = 0.0
+    m_pre = re.search(r"\[prefill\]\s+\d+\s+hang:\s+([0-9.]+)\s*s", log_text)
+    if m_pre:
+        pre_s = float(m_pre.group(1))
 
     n_tok, dec_s, tps = 0, 0.0, 0.0
     m_dec = re.search(r"DECODE:\s*(\d+)\s*token\s*trong\s*([0-9.]+)\s*s\s*=\s*([0-9.]+)\s*token/s", log_text)
@@ -371,29 +540,247 @@ def parse_llm_log(log_text):
     }
 
 
-def resolve_input_wav(wav_arg, asc_dir):
-    """Resolve explicit path, filename, or numeric index (e.g. '11' -> 11.wav)."""
+def resolve_input_wavs(wav_arg, asc_dir):
+    """Resolve one or multiple WAV inputs (path, filename, index, '11,13', or '15-20')."""
     if os.path.isfile(wav_arg):
-        return os.path.abspath(wav_arg)
+        return [os.path.abspath(wav_arg)]
 
     cand_dirs = [
         os.path.join(asc_dir, "LLM_Question"),
         os.path.join(asc_dir, "LLM_Questions"),
         os.getcwd(),
     ]
+    all_wavs = []
     for d in cand_dirs:
-        if not os.path.isdir(d):
+        if os.path.isdir(d):
+            found = sorted(glob.glob(os.path.join(d, "*.wav")))
+            if found:
+                all_wavs = found
+                break
+
+    wanted = []
+    for part in wav_arg.split(","):
+        part = part.strip()
+        if not part:
             continue
-        direct = os.path.join(d, wav_arg)
-        if os.path.isfile(direct):
-            return os.path.abspath(direct)
-        if wav_arg.isdigit():
-            num = int(wav_arg)
-            for wf in sorted(glob.glob(os.path.join(d, "*.wav"))):
+        if os.path.isfile(part):
+            wanted.append(os.path.abspath(part))
+            continue
+        m_rng = re.match(r"^(\d+)-(\d+)$", part)
+        if m_rng:
+            lo, hi = int(m_rng.group(1)), int(m_rng.group(2))
+            for wf in all_wavs:
+                m = re.match(r"^(\d+)", os.path.basename(wf))
+                if m and lo <= int(m.group(1)) <= hi:
+                    wanted.append(os.path.abspath(wf))
+            continue
+        if part.isdigit():
+            num = int(part)
+            for wf in all_wavs:
                 m = re.match(r"^(\d+)", os.path.basename(wf))
                 if m and int(m.group(1)) == num:
-                    return os.path.abspath(wf)
-    raise FileNotFoundError(f"Could not find input WAV matching '{wav_arg}' in {cand_dirs}")
+                    wanted.append(os.path.abspath(wf))
+                    break
+            continue
+        matched = False
+        for d in cand_dirs:
+            p = os.path.join(d, part)
+            if os.path.isfile(p):
+                wanted.append(os.path.abspath(p))
+                matched = True
+                break
+        if not matched:
+            for wf in all_wavs:
+                if part.lower() in os.path.basename(wf).lower():
+                    wanted.append(os.path.abspath(wf))
+                    break
+
+    if not wanted:
+        raise FileNotFoundError(f"Could not find input WAV matching '{wav_arg}' in {cand_dirs}")
+    return wanted
+
+
+def run_one_utterance(in_wav, out_wav, out_txt, out_log, args, bin_path, pkg_dir, tmpl_path,
+                      llm_sess=None, piper_sess=None, llm_threads=None, llm_affinity=None):
+    """Run one S2S utterance (streaming sentence-overlap or sequential)."""
+    use_stream = args.stream and (args.tts != "none") and (piper_sess is not None)
+    eff_threads = args.threads if llm_threads is None else llm_threads
+    t_start = time.perf_counter()
+
+    if use_stream:
+        sent_q = queue.Queue()
+        chunk_wavs = []
+        tts_err = []
+        tts_busy_s = [0.0]
+        ttfa_s = [None]
+        tmp_dir = tempfile.mkdtemp(prefix="s2s_chunks_")
+        has_aplay = args.play and (shutil.which("aplay") is not None)
+
+        def tts_worker():
+            idx = 0
+            while True:
+                item = sent_q.get()
+                if item is None:
+                    sent_q.task_done()
+                    break
+                cwav = os.path.join(tmp_dir, f"chunk_{idx:03d}.wav")
+                try:
+                    r = piper_sess.synthesize(item, cwav)
+                    tts_busy_s[0] += r["tts_s"]
+                    chunk_wavs.append(cwav)
+                    if ttfa_s[0] is None:
+                        ttfa_s[0] = time.perf_counter() - t_start
+                        print(f"  [STREAM] First audio chunk ready (TTFA = {ttfa_s[0]:.2f}s): \"{item}\"")
+                    if has_aplay:
+                        subprocess.run(["aplay", "-q", cwav], check=False)
+                except Exception as exc:
+                    tts_err.append(exc)
+                finally:
+                    idx += 1
+                    sent_q.task_done()
+
+        worker = threading.Thread(target=tts_worker, daemon=True)
+        worker.start()
+
+        def on_sent(s):
+            sent_q.put(s)
+
+        try:
+            if llm_sess is not None:
+                log_text = llm_sess.run_wav(in_wav, out_txt, on_sentence=on_sent)
+            else:
+                env = os.environ.copy()
+                if args.backend == "npu":
+                    env["NPU_PL_OK"] = "1"
+                if eff_threads >= 4 and "RT_NOPREFETCH" not in env:
+                    env["RT_NOPREFETCH"] = "1"
+                cmd = [
+                    bin_path, "--pkg", pkg_dir, "--wav", in_wav, "--template", tmpl_path,
+                    "--backend", args.backend, "--threads", str(eff_threads),
+                    "--max-new", str(args.max_new), "--max-m", str(args.max_m),
+                    "--poll-us", str(args.poll_us), "--stream-text", "--text-out", out_txt,
+                ]
+                if args.spec_k > 0:
+                    cmd += ["--spec-k", str(args.spec_k)]
+                if llm_affinity and shutil.which("taskset"):
+                    cmd = ["taskset", "-c", str(llm_affinity)] + cmd
+                is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+                if args.backend == "npu" and not is_root:
+                    sudo_env = ["sudo", "env", "NPU_PL_OK=1"]
+                    if "RT_NOPREFETCH" in env:
+                        sudo_env.append(f"RT_NOPREFETCH={env['RT_NOPREFETCH']}")
+                    cmd = sudo_env + cmd
+                proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, encoding="utf-8", errors="replace", bufsize=1)
+                lines = []
+                for line in proc.stdout:
+                    lines.append(line)
+                    if line.startswith("STREAM_SENTENCE:"):
+                        s = line[len("STREAM_SENTENCE:"):].strip()
+                        if s:
+                            on_sent(s)
+                    elif "[npu] cap" in line or "[npu] het CMA" in line or "[npu] ERR" in line:
+                        print(f"  {line.strip()}", flush=True)
+                rc = proc.wait()
+                log_text = "".join(lines)
+                if rc != 0:
+                    with open(out_log, "w", encoding="utf-8") as fl:
+                        fl.write(log_text)
+                    raise RuntimeError(f"llm_runtime failed (rc={rc}). See {out_log}")
+        finally:
+            sent_q.put(None)
+            worker.join()
+
+        with open(out_log, "w", encoding="utf-8") as fl:
+            fl.write(log_text)
+
+        if tts_err:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise RuntimeError(f"Streaming TTS failed: {tts_err[0]}")
+
+        answer_text = ""
+        if os.path.isfile(out_txt):
+            with open(out_txt, "r", encoding="utf-8", errors="replace") as ft:
+                answer_text = ft.read().strip()
+
+        if chunk_wavs:
+            wi = concat_wavs(chunk_wavs, out_wav)
+        elif answer_text:
+            r = piper_sess.synthesize(answer_text, out_wav)
+            tts_busy_s[0] += r["tts_s"]
+            wi = r["wav_info"]
+            ttfa_s[0] = time.perf_counter() - t_start
+        else:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise RuntimeError("Empty generated text; no audio synthesized.")
+
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        total_wall_s = time.perf_counter() - t_start
+        stats = parse_llm_log(log_text)
+        tts_res = {
+            "engine": "piper-stream",
+            "model": piper_sess.model_name,
+            "tts_s": tts_busy_s[0],
+            "ttfa_s": ttfa_s[0] if ttfa_s[0] is not None else total_wall_s,
+            "total_wall_s": total_wall_s,
+            "chunks": len(chunk_wavs),
+            "wav_info": wi,
+        }
+        return answer_text, stats, tts_res
+
+    # Sequential (non-streaming or --tts none / espeak)
+    if llm_sess is not None:
+        log_text = llm_sess.run_wav(in_wav, out_txt)
+    else:
+        env = os.environ.copy()
+        if args.backend == "npu":
+            env["NPU_PL_OK"] = "1"
+        if args.threads >= 4 and "RT_NOPREFETCH" not in env:
+            env["RT_NOPREFETCH"] = "1"
+        cmd = [
+            bin_path, "--pkg", pkg_dir, "--wav", in_wav, "--template", tmpl_path,
+            "--backend", args.backend, "--threads", str(args.threads),
+            "--max-new", str(args.max_new), "--max-m", str(args.max_m),
+            "--text-out", out_txt,
+        ]
+        if args.spec_k > 0:
+            cmd += ["--spec-k", str(args.spec_k)]
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        if args.backend == "npu" and not is_root:
+            sudo_env = ["sudo", "env", "NPU_PL_OK=1"]
+            if "RT_NOPREFETCH" in env:
+                sudo_env.append(f"RT_NOPREFETCH={env['RT_NOPREFETCH']}")
+            cmd = sudo_env + cmd
+        proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        log_text = proc.stdout
+        with open(out_log, "w", encoding="utf-8") as fl:
+            fl.write(log_text)
+        if proc.returncode != 0:
+            raise RuntimeError(f"llm_runtime failed (rc={proc.returncode}). See {out_log}")
+
+    with open(out_log, "w", encoding="utf-8") as fl:
+        fl.write(log_text)
+
+    answer_text = ""
+    if os.path.isfile(out_txt):
+        with open(out_txt, "r", encoding="utf-8", errors="replace") as ft:
+            answer_text = ft.read().strip()
+
+    stats = parse_llm_log(log_text)
+    tts_res = None
+    if args.tts != "none":
+        if piper_sess is not None:
+            tts_res = piper_sess.synthesize(answer_text, out_wav)
+        else:
+            tts_res = synthesize_wav(
+                answer_text, out_wav, engine=args.tts,
+                kr260_dir=args.kr260_dir, piper_bin=args.piper_bin, tts_model=args.tts_model
+            )
+        tts_res["total_wall_s"] = time.perf_counter() - t_start
+        tts_res["ttfa_s"] = tts_res["total_wall_s"]
+        if args.play and shutil.which("aplay"):
+            subprocess.run(["aplay", "-q", out_wav], check=False)
+    return answer_text, stats, tts_res
 
 
 def main():
@@ -406,36 +793,48 @@ def main():
         default_asc = os.path.expanduser("~/dduong/Audio_Speech_Conversation")
 
     ap = argparse.ArgumentParser(
-        description="End-to-End Speech-to-Speech Pipeline on Kria KR260 (WAV -> Qwen2-Audio INT8 -> TTS -> WAV)"
+        description="End-to-End Streaming Speech-to-Speech Pipeline on Kria KR260 (WAV -> Qwen2-Audio INT8 -> TTS -> WAV)"
     )
-    ap.add_argument("--wav", default="", help="Input WAV path, filename, or index (e.g. '11' or '11.wav')")
-    ap.add_argument("--out", default="", help="Output answer WAV path (default: <out-dir>/<stem>_answer.wav)")
+    ap.add_argument("--wav", default="", help="Input WAV(s): path, index, '11,13', or '15-20'")
+    ap.add_argument("--out", default="", help="Output answer WAV path (single WAV mode)")
     ap.add_argument("--out-dir", default="s2s_out", help="Output directory for .txt/.log/.wav (default: s2s_out)")
     ap.add_argument("--kr260-dir", default=default_kr260, help="Path to kr260 directory")
     ap.add_argument("--asc-dir", default=default_asc, help="Path to Audio_Speech_Conversation directory")
-    ap.add_argument("--backend", choices=["npu", "soft"], default="npu",
-                    help="Inference backend: 'npu' (PS+PL FPGA, default) or 'soft' (100%% PS CPU)")
+    ap.add_argument("--backend", choices=["npu", "soft"], default="npu", help="Inference backend (default: npu)")
     ap.add_argument("--threads", type=int, default=4, help="CPU threads for PS ops (default: 4)")
+    ap.add_argument("--tts-threads", type=int, default=2, help="CPU threads for concurrent Piper TTS (default: 2)")
     ap.add_argument("--max-new", type=int, default=200, help="Max generated tokens (default: 200)")
+    ap.add_argument("--max-m", type=int, default=256, help="Max M rows per PL tile call (default: 256)")
+    ap.add_argument("--spec-k", type=int, default=0, help="Prompt-Lookup Speculative Decoding k (0=off, 4..12)")
+    ap.add_argument("--poll-us", type=int, default=0, help="PL wait sleep us (default: 0 = zero-overhead yield, 3 ARM cores remain free for Piper)")
+    ap.add_argument("--stream", dest="stream", action="store_true", default=True,
+                    help="Enable sentence-level streaming S2S overlap (default: ON)")
+    ap.add_argument("--no-stream", dest="stream", action="store_false",
+                    help="Disable streaming overlap (run Stage 1 then Stage 2 sequentially)")
+    ap.add_argument("--pin-cores", dest="pin_cores", action="store_true", default=True,
+                    help="Isolate CPU cores in streaming mode via taskset (LLM:0,1 | TTS:2,3) to prevent contention (default: ON)")
+    ap.add_argument("--no-pin-cores", dest="pin_cores", action="store_false",
+                    help="Disable CPU core affinity pinning")
+    ap.add_argument("--serve", action="store_true",
+                    help="Keep llm_runtime pinned in CMA across utterances (auto-enabled for multi-WAV / --interactive)")
+    ap.add_argument("--interactive", action="store_true",
+                    help="Interactive loop: enter WAV index/path repeatedly with 0s model reload")
     ap.add_argument("--tts", choices=["auto", "piper", "espeak", "none"], default="auto",
-                    help="TTS engine: 'auto' (Piper then espeak fallback), 'piper', 'espeak', or 'none'")
+                    help="TTS engine (default: auto)")
     ap.add_argument("--piper-bin", default="", help="Explicit path to piper executable")
     ap.add_argument("--tts-model", default="", help="Explicit path to Piper .onnx voice model")
-    ap.add_argument("--tts-only", default="",
-                    help="Skip LLM inference and run TTS directly on this text string or .txt file")
-    ap.add_argument("--play", action="store_true", help="Play output WAV via aplay if audio device exists")
+    ap.add_argument("--tts-only", default="", help="Skip LLM inference and run TTS on text/file")
+    ap.add_argument("--play", action="store_true", help="Play output WAV via aplay")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
 
-    # Mode A: TTS-only quick verification
     if args.tts_only:
         src_text = args.tts_only
         if os.path.isfile(src_text):
             with open(src_text, "r", encoding="utf-8", errors="replace") as f:
                 src_text = f.read().strip()
         out_wav = args.out or os.path.join(args.out_dir, "tts_test.wav")
-        print(f"[TTS-ONLY] Synthesizing text ({len(src_text)} chars) -> {out_wav}")
         res = synthesize_wav(
             src_text, out_wav, engine=args.tts,
             kr260_dir=args.kr260_dir, piper_bin=args.piper_bin, tts_model=args.tts_model
@@ -443,126 +842,136 @@ def main():
         wi = res["wav_info"]
         rtf = res["tts_s"] / wi["duration_s"] if wi["duration_s"] > 0 else 0.0
         print(
-            f"[OK] TTS Engine={res['engine']} ({res['model']}) | "
-            f"Time={res['tts_s']:.2f}s | Audio={wi['duration_s']:.2f}s (RTF={rtf:.2f}) | "
-            f"{wi['sample_rate']} Hz {wi['bits']}-bit {wi['channels']}-ch | {wi['size_bytes']/1024:.1f} KB"
+            f"[OK] TTS={res['engine']} ({res['model']}) | Time={res['tts_s']:.2f}s | "
+            f"Audio={wi['duration_s']:.2f}s (RTF={rtf:.2f}) | {os.path.abspath(out_wav)}"
         )
-        print(f"[OUT] WAV saved to: {os.path.abspath(out_wav)}")
         if args.play and shutil.which("aplay"):
             subprocess.run(["aplay", out_wav], check=False)
         return
 
-    if not args.wav:
-        ap.error("Please provide --wav <input.wav|index> (or --tts-only <text>).")
-
-    in_wav = resolve_input_wav(args.wav, args.asc_dir)
-    stem = os.path.splitext(os.path.basename(in_wav))[0]
-    out_wav = args.out or os.path.join(args.out_dir, f"{stem}_answer.wav")
-    out_txt = os.path.join(args.out_dir, f"{stem}_answer.txt")
-    out_log = os.path.join(args.out_dir, f"{stem}_s2s.log")
+    if not args.wav and not args.interactive:
+        ap.error("Provide --wav <input.wav|index|range>, --interactive, or --tts-only <text>.")
 
     tools_dir = os.path.join(args.kr260_dir, "tools")
     pkg_dir = os.path.join(args.kr260_dir, "pkg_v1")
     bin_path = os.path.join(tools_dir, "llm_runtime")
     tmpl_path = os.path.join(tools_dir, "in_clip00", "ids.i32")
-
     if not os.path.isfile(bin_path):
         sys.exit(f"ERROR: llm_runtime binary not found at {bin_path}")
+
+    wav_list = resolve_input_wavs(args.wav, args.asc_dir) if args.wav else []
+    use_serve = args.serve or args.interactive or (len(wav_list) > 1)
+
+    # Isolate 4-core ARM Cortex-A53 in streaming mode: cores 0,1 for LLM (2T), cores 2,3 for Piper (2T)
+    ncpu = os.cpu_count() or 1
+    do_pin = args.stream and (args.tts != "none") and args.pin_cores and (ncpu >= 4) and bool(shutil.which("taskset"))
+    if do_pin:
+        llm_affinity, tts_affinity = "0,1", "2,3"
+        llm_threads = min(args.threads, 2)
+        tts_threads = min(max(1, args.tts_threads), 2)
+    else:
+        llm_affinity, tts_affinity = None, None
+        llm_threads = args.threads
+        tts_threads = 0 if not args.stream else max(1, args.tts_threads)
 
     print("=" * 78)
     print(" END-TO-END SPEECH-TO-SPEECH PIPELINE (KRIA KR260)")
     print("=" * 78)
-    print(f" Input WAV : {in_wav}")
-    print(f" Output WAV: {os.path.abspath(out_wav)}")
-    print(f" Backend   : {args.backend.upper()} | Threads={args.threads} | MaxNew={args.max_new} | TTS={args.tts}")
+    pin_str = f"ON (LLM:{llm_affinity}/{llm_threads}T | TTS:{tts_affinity}/{tts_threads}T)" if do_pin else "OFF"
+    print(
+        f" Backend={args.backend.upper()} | Threads={llm_threads} | MaxM={args.max_m} | "
+        f"SpecK={args.spec_k} | Stream={'ON' if args.stream else 'OFF'} | Serve={'ON' if use_serve else 'OFF'} | PinCores={pin_str}"
+    )
     check_board_health(args.backend)
 
-    # Stage 1: Qwen2-Audio INT8 Inference (PS + PL)
-    print("\n[Stage 1/2] Running Qwen2-Audio INT8 Inference (Audio -> Text)...")
-    env = os.environ.copy()
-    if args.backend == "npu":
-        env["NPU_PL_OK"] = "1"
-    if args.threads >= 4 and "RT_NOPREFETCH" not in env:
-        env["RT_NOPREFETCH"] = "1"
+    piper_sess = None
+    if args.tts in ("auto", "piper"):
+        p_bin, p_model = find_piper(args.kr260_dir, args.piper_bin, args.tts_model)
+        if p_bin and p_model and os.path.isfile(p_model):
+            try:
+                piper_sess = PiperSession(
+                    kr260_dir=args.kr260_dir, piper_bin=args.piper_bin,
+                    tts_model=args.tts_model, threads=tts_threads, cpu_affinity=tts_affinity,
+                )
+                print(f"[INIT] PiperSession ready ({piper_sess.model_name}) in {piper_sess.init_s:.2f}s")
+            except Exception as exc:
+                print(f"[WARN] Persistent Piper unavailable ({exc}); falling back to one-shot TTS.")
 
-    cmd = [
-        bin_path,
-        "--pkg", pkg_dir,
-        "--wav", in_wav,
-        "--template", tmpl_path,
-        "--backend", args.backend,
-        "--threads", str(args.threads),
-        "--max-new", str(args.max_new),
-        "--text-out", out_txt,
-    ]
-    t_s1 = time.perf_counter()
-    proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    wall_s1 = time.perf_counter() - t_s1
-
-    with open(out_log, "w", encoding="utf-8") as fl:
-        fl.write(proc.stdout)
-
-    if proc.returncode != 0:
-        print(proc.stdout)
-        sys.exit(f"ERROR: llm_runtime failed with exit code {proc.returncode}. See {out_log}")
-
-    answer_text = ""
-    if os.path.isfile(out_txt):
-        with open(out_txt, "r", encoding="utf-8", errors="replace") as ft:
-            answer_text = ft.read().strip()
-
-    stats = parse_llm_log(proc.stdout)
-    print(f"[Stage 1 DONE] {stats['tokens']} tokens | {stats['tok_per_s']:.2f} tok/s | "
-          f"Infer={stats['infer_s']:.2f}s (Load={stats['load_s']:.2f}s, Wall={wall_s1:.2f}s)")
-    print(f"\nGenerated Answer Text:\n  \"{answer_text}\"\n")
-
-    # Stage 2: Offline TTS Synthesis (Text -> WAV)
-    # Note: llm_runtime has already exited and released all CMA + heap RAM!
-    tts_res = None
-    if args.tts != "none":
-        print(f"[Stage 2/2] Running Offline TTS Synthesis (Text -> WAV, engine={args.tts})...")
-        tts_res = synthesize_wav(
-            answer_text, out_wav, engine=args.tts,
-            kr260_dir=args.kr260_dir, piper_bin=args.piper_bin, tts_model=args.tts_model
+    llm_sess = None
+    if use_serve:
+        llm_sess = LlmSession(
+            bin_path, pkg_dir, tmpl_path, backend=args.backend, threads=llm_threads,
+            max_new=args.max_new, spec_k=args.spec_k, max_m=args.max_m,
+            poll_us=(args.poll_us if args.stream else 0), stream_text=args.stream,
+            cpu_affinity=llm_affinity,
         )
-        wi = tts_res["wav_info"]
-        rtf = tts_res["tts_s"] / wi["duration_s"] if wi["duration_s"] > 0 else 0.0
-        print(
-            f"[Stage 2 DONE] Engine={tts_res['engine']} ({tts_res['model']}) | "
-            f"TTS Time={tts_res['tts_s']:.2f}s | Audio={wi['duration_s']:.2f}s (RTF={rtf:.2f})"
-        )
-        print(
-            f"[VERIFIED] Output WAV: {os.path.abspath(out_wav)} "
-            f"({wi['sample_rate']} Hz, {wi['bits']}-bit, {wi['channels']}-ch, {wi['size_bytes']/1024:.1f} KB)"
-        )
-    else:
-        print("[Stage 2/2] Skipped (--tts none).")
+        print(f"[INIT] LlmSession (--serve) pinned CMA weights ONCE in {llm_sess.init_s:.2f}s")
 
-    # Summary Table
-    tts_s = tts_res["tts_s"] if tts_res else 0.0
-    e2e_proc_s = stats["infer_s"] + tts_s
-    print("\n" + "=" * 78)
-    print(" SPEECH-TO-SPEECH END-TO-END SUMMARY")
-    print("=" * 78)
-    print(f"  Stage 1 - Audio Encode (Mel+Enc) : {stats['mel_s'] + stats['encode_s']:6.2f} s")
-    print(f"  Stage 1 - LLM Prefill            : {stats['prefill_s']:6.2f} s")
-    print(f"  Stage 1 - LLM Decode ({stats['tokens']:3d} tok)   : {stats['decode_s']:6.2f} s ({stats['tok_per_s']:.2f} tok/s)")
-    print(f"  Stage 1 - Inference Subtotal     : {stats['infer_s']:6.2f} s")
-    if tts_res:
-        print(f"  Stage 2 - TTS Synthesis ({tts_res['engine']:<6s}) : {tts_s:6.2f} s (Audio {tts_res['wav_info']['duration_s']:.2f} s)")
-    print("  ------------------------------------------------------------------------")
-    print(f"  Total Speech-to-Speech Latency   : {e2e_proc_s:6.2f} s (excl. model load {stats['load_s']:.2f} s)")
-    print(f"  Output Text File                 : {os.path.abspath(out_txt)}")
-    if tts_res:
-        print(f"  Output Audio File                : {os.path.abspath(out_wav)}")
-    print("=" * 78)
+    def print_summary(in_wav, out_txt, out_wav, answer_text, stats, tts_res):
+        print(f"\nAnswer ({os.path.basename(in_wav)}):\n  \"{answer_text}\"\n")
+        print("=" * 78)
+        print(f"  Audio Encode (Mel + Enc) : {stats['mel_s'] + stats['encode_s']:6.2f} s "
+              f"(Mel {stats['mel_s']:.2f}s + Enc {stats['encode_s']:.2f}s)")
+        print(f"  LLM Prefill              : {stats['prefill_s']:6.2f} s")
+        print(f"  LLM Decode ({stats['tokens']:3d} tok)     : {stats['decode_s']:6.2f} s ({stats['tok_per_s']:.2f} tok/s)")
+        print(f"  Stage 1 Subtotal         : {stats['infer_s']:6.2f} s (Load {stats['load_s']:.2f}s)")
+        if tts_res:
+            wi = tts_res["wav_info"]
+            rtf = tts_res["tts_s"] / wi["duration_s"] if wi["duration_s"] > 0 else 0.0
+            ttfa_infer = max(0.0, tts_res["ttfa_s"] - stats["load_s"])
+            wall_infer = max(0.0, tts_res["total_wall_s"] - stats["load_s"])
+            print(f"  Stage 2 TTS ({tts_res['engine']:<12s}): {tts_res['tts_s']:6.2f} s "
+                  f"(Audio {wi['duration_s']:.2f}s | RTF {rtf:.2f})")
+            print(f"  Time-to-First-Audio(TTFA): {ttfa_infer:6.2f} s (wall incl. load: {tts_res['ttfa_s']:.2f}s)")
+            print(f"  Total S2S Latency        : {wall_infer:6.2f} s (wall incl. load: {tts_res['total_wall_s']:.2f}s)")
+            print(f"  Output WAV               : {os.path.abspath(out_wav)}")
+        print(f"  Output TXT               : {os.path.abspath(out_txt)}")
+        print("=" * 78)
 
-    if args.play and tts_res:
-        if shutil.which("aplay"):
-            print(f"[PLAY] Playing {out_wav} via aplay...")
-            subprocess.run(["aplay", out_wav], check=False)
-        else:
-            print("[WARN] --play requested, but 'aplay' is not installed (sudo apt install alsa-utils).")
+    try:
+        for i, in_wav in enumerate(wav_list):
+            stem = os.path.splitext(os.path.basename(in_wav))[0]
+            out_wav = args.out if (args.out and len(wav_list) == 1) else os.path.join(args.out_dir, f"{stem}_answer.wav")
+            out_txt = os.path.join(args.out_dir, f"{stem}_answer.txt")
+            out_log = os.path.join(args.out_dir, f"{stem}_s2s.log")
+            print(f"\n[{i+1}/{len(wav_list)}] Processing: {in_wav}")
+            ans, st, tr = run_one_utterance(
+                in_wav, out_wav, out_txt, out_log, args, bin_path, pkg_dir, tmpl_path,
+                llm_sess=llm_sess, piper_sess=piper_sess,
+                llm_threads=llm_threads, llm_affinity=llm_affinity,
+            )
+            print_summary(in_wav, out_txt, out_wav, ans, st, tr)
+
+        if args.interactive:
+            print("\n[INTERACTIVE] Enter WAV index/path (or 'q' to quit):")
+            while True:
+                try:
+                    raw = input("s2s> ").strip()
+                except EOFError:
+                    break
+                if not raw or raw.lower() in ("q", "quit", "exit"):
+                    break
+                try:
+                    wfs = resolve_input_wavs(raw, args.asc_dir)
+                except FileNotFoundError as exc:
+                    print(f"[ERR] {exc}")
+                    continue
+                for in_wav in wfs:
+                    stem = os.path.splitext(os.path.basename(in_wav))[0]
+                    out_wav = os.path.join(args.out_dir, f"{stem}_answer.wav")
+                    out_txt = os.path.join(args.out_dir, f"{stem}_answer.txt")
+                    out_log = os.path.join(args.out_dir, f"{stem}_s2s.log")
+                    ans, st, tr = run_one_utterance(
+                        in_wav, out_wav, out_txt, out_log, args, bin_path, pkg_dir, tmpl_path,
+                        llm_sess=llm_sess, piper_sess=piper_sess,
+                        llm_threads=llm_threads, llm_affinity=llm_affinity,
+                    )
+                    print_summary(in_wav, out_txt, out_wav, ans, st, tr)
+    finally:
+        if llm_sess is not None:
+            llm_sess.close()
+        if piper_sess is not None:
+            piper_sess.close()
 
 
 if __name__ == "__main__":

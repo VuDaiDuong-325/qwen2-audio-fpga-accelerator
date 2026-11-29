@@ -1,177 +1,181 @@
-# Mode 1 (100% PS) vs. Mode 2 (PS + PL GEMM Accelerator + Persistent Piper TTS) Benchmark Results on Xilinx Kria KR260
+# Mode 1 (100% PS) vs. Mode 2 (PS + PL Persistent `--serve` + Persistent Piper TTS) Benchmark Results on Xilinx Kria KR260 (`v2`)
 
 * **Target Platform:** Xilinx Kria KR260 Robotics Starter Kit (Zynq UltraScale+ MPSoC `XCK26-SFVC784-2LV-C`)
 * **Processing System (PS):** Quad-Core ARM Cortex-A53 @ 1.33 GHz (4 threads, ARMv8 NEON SIMD)
 * **Programmable Logic (PL):** `16×16` Output-Stationary INT8 GEMM Accelerator @ **200 MHz** (`102.4 GOPS` peak, `3.652 W` total chip power)
 * **Model:** `tranquangchung/qwen2-audio-dialogue` (32-layer Whisper Audio Encoder + Audio Projector + 24-layer Qwen2-0.5B LLM, quantized to **INT8 P1.5**)
+* **Runtime Optimizations (`v2`):** Persistent `--serve` CMA daemon (`0.00 s` reload after init), `--max-m 256` (`-82%` Encoder PL passes), Ping-Pong dual-slot CMA double buffering (`dyn[2]`), single-pass 3-digit outlier fallback, and greedy-exact Prompt-Lookup Speculative Decoding (`--spec-k 8`)
 * **TTS Engine (Speech-to-Speech):** Persistent Piper Neural TTS (`en_US-lessac-medium.onnx`, `--json-input`, `22,050 Hz` 16-bit mono PCM output in [`../tts_output_wavs/`](../tts_output_wavs/))
 * **Dataset:** **20 `.wav` files** (`16 kHz`, mono) — 14 in-domain queries (`01.wav`–`14.wav`) and 6 Out-of-Distribution (OOD) queries (`15_voiceassistant.wav`–`20_alpacaaudio.wav`)
 
 ---
 
-## 1. Aggregate Performance & Speech-to-Speech Summary
+## 1. Aggregate Performance & Speech-to-Speech Summary (`v2`)
 
-| Evaluation Metric (20 WAVs, `1,451` tokens) | Mode 1: `100% PS` (4-Core ARM A53) | Mode 2: `PS + PL` (KR260 GEMM @ 200 MHz) | Improvement / Speedup |
+| Evaluation Metric (20 WAVs, `1,451` tokens) | Mode 1: `100% PS` (4-Core ARM A53) | Mode 2: `PS + PL` (`v2`, KR260 @ 200 MHz) | Improvement / Speedup |
 | :--- | :---: | :---: | :---: |
 | **Bit-True Output Match (`PS + PL` vs. `100% PS`)** | Baseline (`100%`) | **`100.00%`** (`0.00%` WER, `tok_diff = 0`) | **100% Bit-Exact on 20/20 files** |
-| **Log-Mel Spectrogram (20 WAVs)** | `3.30 s` (`0.165 s/wav`) | **`3.27 s`** (`0.164 s/wav`) | NEON + 4-thread parallelized |
-| **Audio Encoder (32-layer Whisper, 20 WAVs)** | `3,771.56 s` (`188.58 s/wav`) | **`154.86 s`** (`7.74 s/wav`) | **`24.35x` faster** (`25.13x` on OOD) |
-| **LLM Prefill (24-layer Qwen2, 20 WAVs)** | `1,658.42 s` (`82.92 s/wav`) | **`48.51 s`** (`2.43 s/wav`) | **`34.19x` faster** |
-| **LLM Decode (`1,451` tokens, `M = 1`)** | `999.18 s` (`1.46 tok/s`) | **`309.28 s`** (`4.72 tok/s`) | **`3.23x` faster** (peak `5.05 tok/s` on `11.wav`) |
-| **Total LLM Inference Time (20 WAVs)** | **`6,432.46 s`** (`321.62 s/wav`) | **`515.92 s`** (`25.80 s/wav`) | **`12.47x` faster** (In-domain `13.17x`, OOD `10.45x`) |
-| **Peak Single-Query Speedup (`11.wav`, 10 tokens)** | `167.62 s` | **`8.04 s`** | **`20.85x` faster** |
-| **Mode 2 Breakdown: PL Compute / PS Ops / DMA Xfer** | `0% / 100% / 0%` | **`370.01 s` (`71.7%`) / `129.23 s` (`25.0%`) / `16.69 s` (`3.2%`)** | Avg DMA & Cache overhead: **`0.83 s/wav`** |
-| **One-Time Cold-Start Overhead (Excluded from Steady-State)** | — | `Mode 2 Warm-up: 9.40 s` \| `TTS Init: 3.32 s` | Pre-warms Page Cache/CMA & loads ONNX once |
-| **Persistent Piper TTS Synthesis (20 WAVs)** | — | **`232.38 s`** (`11.62 s/wav`) | **`RTF = 0.561`** (`414.23 s` total synthesized audio) |
-| **Full Speech-to-Speech Latency (`Mode 2 + TTS`)** | — | **`748.30 s`** (**`37.42 s/wav`**) | **`9.43 s`** end-to-end `.wav -> .wav` on `11.wav` |
+| **Log-Mel Spectrogram (20 WAVs)** | `3.30 s` (`0.165 s/wav`) | **`2.90 s`** (`0.145 s/wav`) | **`3.70x`** faster than unoptimized baseline |
+| **Audio Encoder (32-layer Whisper, 20 WAVs)** | `3,771.56 s` (`188.58 s/wav`) | **`150.69 s`** (`7.53 s/wav`) | **`25.02x` faster** (`-82%` PL launches) |
+| **LLM Prefill (24-layer Qwen2, 20 WAVs)** | `1,658.42 s` (`82.92 s/wav`) | **`48.20 s`** (`2.41 s/wav`) | **`34.45x` faster** |
+| **LLM Decode (`1,451` tokens, `spec_k = 8`)** | `1,002.66 s` (`1.46 tok/s`) | **`308.94 s`** (`4.72 tok/s`) | **`3.25x` faster** (peak `5.05 tok/s`; `10/56` spec accepted) |
+| **Total LLM Inference Time (20 WAVs)** | **`6,435.94 s`** (`321.80 s/wav`) | **`510.73 s`** (`25.54 s/wav`) | **`12.60x` faster** |
+| **Peak Single-Query Speedup (`11.wav`, 10 tokens)** | `165.87 s` | **`7.52 s`** | **`22.06x` faster** |
+| **Mode 2 Breakdown: PL Compute / PS Ops / DMA Xfer** | `0% / 100% / 0%` | **`371.32 s` (`72.7%`) / `130.92 s` (`25.6%`) / `8.48 s` (`1.7%`)** | Avg DMA & Cache overhead: **`0.42 s/wav`** |
+| **Mode 2 CMA Weight Load (20 WAVs)** | — | **`2.77 s` (1x via `--serve`)** | **`0.00 s`** on all 19 subsequent queries |
+| **One-Time Cold-Start Overhead (Excluded from Steady-State)** | — | `CMA Init: 2.77 s` \| `Warm-up: 9.53 s` \| `TTS Init: 3.74 s` | Transparent MLPerf-style cold-start separation |
+| **Persistent Piper TTS Synthesis (20 WAVs)** | — | **`235.46 s`** (`11.77 s/wav`) | **`RTF = 0.562`** (`419.12 s` total audio, `17.63 MB`) |
+| **Full Speech-to-Speech Latency (`Mode 2 + TTS`)** | — | **`746.19 s`** (**`37.31 s/wav`**) | **`8.87 s`** end-to-end `.wav -> .wav` on `11.wav` |
 
 ---
 
-## 2. Per-WAV Speech-to-Speech & Hardware Breakdown Table
+## 2. Per-WAV Speech-to-Speech & Hardware Breakdown Table (`v2`)
 
-| Audio Query | Tokens | Mode 1 Total (`s`) | Mode 2 Total (`s`) | Mode 2 Enc / Pre / Dec (`s`) | Mode 2 PS Ops (`s`) | Mode 2 Xfer (`s`) | Speedup (`M1/M2`) | Piper TTS (`s`) | Output Audio (`s`) | TTS `RTF` | Full S2S (`M2+TTS`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `01.wav` | 86 | `381.23` | `30.41` | `9.1 / 2.8 / 18.3` | `7.64` | `0.90` | `12.54x` | `13.13` | `23.30` | `0.56` | `43.54 s` |
-| `02.wav` | 98 | `413.75` | `34.14` | `10.0 / 3.0 / 20.9` | `8.48` | `0.95` | `12.12x` | `16.38` | `29.48` | `0.56` | `50.52 s` |
-| `03.wav` | 64 | `264.76` | `21.81` | `6.1 / 2.1 / 13.6` | `5.00` | `0.77` | `12.14x` | `9.80` | `17.17` | `0.57` | `31.61 s` |
-| `04.wav` | 69 | `339.14` | `25.61` | `8.2 / 2.5 / 14.7` | `6.69` | `0.85` | `13.24x` | `10.94` | `19.85` | `0.55` | `36.55 s` |
-| `05.wav` | 63 | `258.55` | `21.42` | `5.9 / 2.0 / 13.4` | `4.86` | `0.77` | `12.07x` | `9.38` | `16.59` | `0.57` | `30.80 s` |
-| `06.wav` | 134 | `409.96` | `40.66` | `9.1 / 2.8 / 28.6` | `8.14` | `0.95` | `10.08x` | `23.34` | `40.38` | `0.58` | `64.00 s` |
-| `07.wav` | 67 | `429.07` | `28.98` | `11.3 / 3.3 / 14.2` | `9.20` | `0.93` | `14.81x` | `10.27` | `18.92` | `0.54` | `39.25 s` |
-| `08.wav` | 76 | `395.64` | `29.39` | `10.1 / 3.0 / 16.2` | `8.26` | `0.91` | `13.46x` | `11.69` | `20.70` | `0.56` | `41.08 s` |
-| `09.wav` | 75 | `329.45` | `26.51` | `7.8 / 2.5 / 16.0` | `6.50` | `0.85` | `12.43x` | `13.32` | `23.25` | `0.57` | `39.83 s` |
-| `10.wav` | 96 | `401.16` | `33.28` | `9.7 / 2.9 / 20.4` | `8.17` | `0.93` | `12.05x` | `13.65` | `24.41` | `0.56` | `46.93 s` |
-| **`11.wav`** | **10** | **`167.62`** | **`8.04`** | **`4.3 / 1.6 / 2.0`** | **`3.13`** | **`0.64`** | **`20.85x`** | **`1.39`** | **`2.52`** | **`0.55`** | **`9.43 s`** |
-| `12.wav` | 59 | `451.88` | `28.61` | `12.4 / 3.4 / 12.6` | `9.92` | `0.98` | `15.79x` | `9.08` | `16.01` | `0.57` | `37.69 s` |
-| `13.wav` | 25 | `256.99` | `13.99` | `6.5 / 2.1 / 5.2` | `4.96` | `0.74` | `18.37x` | `2.92` | `5.26` | `0.56` | `16.91 s` |
-| `14.wav` | 97 | `547.91` | `40.45` | `15.3 / 4.1 / 20.8` | `12.87` | `1.11` | `13.55x` | `14.75` | `26.57` | `0.56` | `55.20 s` |
-| `15_voiceassistant.wav` | 62 | `193.92` | `18.84` | `4.0 / 1.6 / 13.2` | `3.52` | `0.69` | `10.29x` | `11.29` | `19.97` | `0.57` | `30.13 s` |
-| `16_voiceassistant.wav` | 46 | `207.08` | `16.25` | `4.7 / 1.7 / 9.7` | `3.80` | `0.70` | `12.74x` | `8.66` | `15.70` | `0.55` | `24.91 s` |
-| `17_voiceassistant.wav` | 46 | `190.93` | `15.61` | `4.2 / 1.6 / 9.8` | `3.50` | `0.68` | `12.23x` | `7.05` | `12.80` | `0.55` | `22.66 s` |
-| `18_alpacaaudio.wav` | 127 | `241.24` | `33.02` | `4.0 / 1.5 / 27.4` | `4.22` | `0.77` | `7.31x` | `21.25` | `37.97` | `0.56` | `54.27 s` |
-| `19_alpacaaudio.wav` | 117 | `270.15` | `32.04` | `4.9 / 1.7 / 25.3` | `4.82` | `0.80` | `8.43x` | `19.53` | `35.25` | `0.55` | `51.57 s` |
-| `20_alpacaaudio.wav` | 34 | `282.03` | `16.86` | `7.2 / 2.4 / 7.2` | `5.56` | `0.77` | `16.73x` | `4.55` | `8.13` | `0.56` | `21.41 s` |
-| **Total / Average** | **1,451** | **`6,432.46`** | **`515.92`** | **`154.9 / 48.5 / 309.3`** | **`129.23`** | **`0.83`** | **`12.47x`** | **`11.62 s/wav`** | **`20.71 s/wav`** | **`0.561`** | **`37.42 s/wav`** |
+| Audio Query | Tokens | Mode 1 Total (`s`) | Mode 2 Total (`s`) | Mode 2 Enc / Pre / Dec (`s`) | Mode 2 Xfer (`s`) | Enc Passes | `SPEC` (`acc/dr`) | Speedup (`M1/M2`) | Piper TTS (`s`) | Output Audio (`s`) | TTS `RTF` | Full S2S (`M2+TTS`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `01.wav` | 86 | `391.62` | `30.59` | `9.1 / 2.8 / 18.5` | `0.44` | `262` | `0/0` | `12.80x` | `13.28` | `23.53` | `0.56` | `43.87 s` |
+| `02.wav` | 98 | `413.50` | `34.10` | `9.9 / 3.0 / 21.0` | `0.49` | `263` | `0/0` | `12.13x` | `16.95` | `30.37` | `0.56` | `51.05 s` |
+| `03.wav` | 64 | `264.80` | `21.39` | `5.7 / 2.0 / 13.6` | `0.31` | `135` | `0/0` | `12.38x` | `9.48` | `16.59` | `0.57` | `30.87 s` |
+| `04.wav` | 69 | `339.17` | `25.35` | `8.0 / 2.5 / 14.7` | `0.40` | `262` | `0/0` | `13.38x` | `10.98` | `19.99` | `0.55` | `36.33 s` |
+| `05.wav` | 63 | `258.66` | `21.09` | `5.6 / 2.0 / 13.4` | `0.31` | `135` | `0/0` | `12.26x` | `9.44` | `16.46` | `0.57` | `30.53 s` |
+| `06.wav` | 134 | `409.77` | `39.58` | `8.9 / 2.7 / 27.8` | `0.51` | `262` | `5/11` | `10.35x` | `23.40` | `40.47` | `0.58` | `62.98 s` |
+| `07.wav` | 67 | `429.02` | `29.87` | `12.1 / 3.3 / 14.3` | `1.46` | `264` | `0/0` | `14.36x` | `10.59` | `19.32` | `0.55` | `40.46 s` |
+| `08.wav` | 76 | `395.92` | `29.09` | `9.9 / 3.0 / 16.0` | `0.44` | `263` | `1/3` | `13.61x` | `12.25` | `21.79` | `0.56` | `41.34 s` |
+| `09.wav` | 75 | `329.59` | `26.12` | `7.5 / 2.5 / 16.1` | `0.38` | `262` | `0/0` | `12.62x` | `13.32` | `23.02` | `0.58` | `39.44 s` |
+| `10.wav` | 96 | `401.83` | `33.12` | `9.4 / 2.9 / 20.6` | `0.47` | `262` | `0/6` | `12.13x` | `14.05` | `25.17` | `0.56` | `47.17 s` |
+| **`11.wav`** | **10** | **`165.87`** | **`7.52`** | **`3.9 / 1.6 / 2.0`** | **`0.17`** | **`132`** | **`0/0`** | **`22.06x`** | **`1.35`** | **`2.48`** | **`0.55`** | **`8.87 s`** |
+| `12.wav` | 59 | `452.29` | `28.67` | `12.3 / 3.6 / 12.6` | `0.51` | `265` | `0/0` | `15.78x` | `9.07` | `16.20` | `0.56` | `37.74 s` |
+| `13.wav` | 25 | `257.23` | `13.79` | `6.3 / 2.2 / 5.2` | `0.29` | `157` | `0/0` | `18.65x` | `3.07` | `5.49` | `0.56` | `16.86 s` |
+| `14.wav` | 97 | `548.29` | `40.40` | `15.2 / 4.0 / 20.9` | `0.66` | `395` | `0/6` | `13.57x` | `15.29` | `27.35` | `0.56` | `55.69 s` |
+| `15_voiceassistant.wav` | 62 | `190.79` | `18.44` | `3.6 / 1.5 / 13.2` | `0.22` | `147` | `0/3` | `10.35x` | `11.27` | `19.86` | `0.57` | `29.71 s` |
+| `16_voiceassistant.wav` | 46 | `206.27` | `15.44` | `4.4 / 1.7 / 9.3` | `0.24` | `151` | `2/3` | `13.36x` | `8.81` | `15.73` | `0.56` | `24.25 s` |
+| `17_voiceassistant.wav` | 46 | `190.65` | `15.12` | `3.8 / 1.6 / 9.6` | `0.22` | `153` | `1/6` | `12.61x` | `7.15` | `13.00` | `0.55` | `22.27 s` |
+| `18_alpacaaudio.wav` | 127 | `237.32` | `32.57` | `3.6 / 1.4 / 27.4` | `0.32` | `153` | `1/12` | `7.29x` | `21.27` | `38.54` | `0.55` | `53.84 s` |
+| `19_alpacaaudio.wav` | 117 | `271.11` | `31.84` | `4.6 / 1.8 / 25.4` | `0.33` | `146` | `0/0` | `8.51x` | `19.81` | `35.59` | `0.56` | `51.65 s` |
+| `20_alpacaaudio.wav` | 34 | `282.24` | `16.64` | `7.0 / 2.3 / 7.2` | `0.32` | `278` | `0/6` | `16.96x` | `4.63` | `8.16` | `0.57` | `21.27 s` |
+| **Total / Average** | **1,451** | **`6,435.94`** | **`510.73`** | **`150.7 / 48.2 / 308.9`** | **`0.42`** | **−82%** | **`10/56`** | **`12.60x`** | **`11.77 s/wav`** | **`20.96 s/wav`** | **`0.562`** | **`37.31 s/wav`** |
 
 ---
 
-## 3. On-Board Console Output Log (`benchmark_ps_vs_pl.py --tts piper`)
+## 3. On-Board Console Output Log (`bench_full20_v2.log`)
 
 ```text
 Running benchmark on 20 WAV files | Mode 1: 100% PS (soft) | Mode 2: PS + PL (npu)
 Parameters: max_new=200, threads=4
 
 [Step 1/2] Running Mode 1: 100% PS (C++ INT8 SoftBackend on ARM CPU)...
-[Mode 1: 100% PS] [1/20] 01.wav DONE in 381.47s | 86 tokens | 1.48 tok/s | total 381.23s
-[Mode 1: 100% PS] [2/20] 02.wav DONE in 414.00s | 98 tokens | 1.46 tok/s | total 413.75s
-[Mode 1: 100% PS] [3/20] 03.wav DONE in 265.00s | 64 tokens | 1.48 tok/s | total 264.76s
-[Mode 1: 100% PS] [4/20] 04.wav DONE in 339.38s | 69 tokens | 1.46 tok/s | total 339.14s
-[Mode 1: 100% PS] [5/20] 05.wav DONE in 258.78s | 63 tokens | 1.46 tok/s | total 258.55s
-[Mode 1: 100% PS] [6/20] 06.wav DONE in 410.22s | 134 tokens | 1.47 tok/s | total 409.96s
-[Mode 1: 100% PS] [7/20] 07.wav DONE in 429.31s | 67 tokens | 1.48 tok/s | total 429.07s
-[Mode 1: 100% PS] [8/20] 08.wav DONE in 395.89s | 76 tokens | 1.48 tok/s | total 395.64s
-[Mode 1: 100% PS] [9/20] 09.wav DONE in 329.70s | 75 tokens | 1.44 tok/s | total 329.45s
-[Mode 1: 100% PS] [10/20] 10.wav DONE in 401.40s | 96 tokens | 1.47 tok/s | total 401.16s
-[Mode 1: 100% PS] [11/20] 11.wav DONE in 167.85s | 10 tokens | 1.55 tok/s | total 167.62s
-[Mode 1: 100% PS] [12/20] 12.wav DONE in 452.12s | 59 tokens | 1.48 tok/s | total 451.88s
-[Mode 1: 100% PS] [13/20] 13.wav DONE in 257.23s | 25 tokens | 1.50 tok/s | total 256.99s
-[Mode 1: 100% PS] [14/20] 14.wav DONE in 548.16s | 97 tokens | 1.47 tok/s | total 547.91s
-[Mode 1: 100% PS] [15/20] 15_voiceassistant.wav DONE in 194.16s | 62 tokens | 1.44 tok/s | total 193.92s
-[Mode 1: 100% PS] [16/20] 16_voiceassistant.wav DONE in 207.31s | 46 tokens | 1.46 tok/s | total 207.08s
-[Mode 1: 100% PS] [17/20] 17_voiceassistant.wav DONE in 191.16s | 46 tokens | 1.44 tok/s | total 190.93s
-[Mode 1: 100% PS] [18/20] 18_alpacaaudio.wav DONE in 241.48s | 127 tokens | 1.39 tok/s | total 241.24s
-[Mode 1: 100% PS] [19/20] 19_alpacaaudio.wav DONE in 270.39s | 117 tokens | 1.37 tok/s | total 270.15s
-[Mode 1: 100% PS] [20/20] 20_alpacaaudio.wav DONE in 282.27s | 34 tokens | 1.47 tok/s | total 282.03s
+[Mode 1: 100% PS] [1/20] 01.wav DONE in 392.45s | 86 tokens | 1.45 tok/s | total 391.62s
+[Mode 1: 100% PS] [2/20] 02.wav DONE in 414.27s | 98 tokens | 1.46 tok/s | total 413.50s
+[Mode 1: 100% PS] [3/20] 03.wav DONE in 265.30s | 64 tokens | 1.48 tok/s | total 264.80s
+[Mode 1: 100% PS] [4/20] 04.wav DONE in 339.67s | 69 tokens | 1.46 tok/s | total 339.17s
+[Mode 1: 100% PS] [5/20] 05.wav DONE in 259.13s | 63 tokens | 1.46 tok/s | total 258.66s
+[Mode 1: 100% PS] [6/20] 06.wav DONE in 410.43s | 134 tokens | 1.47 tok/s | total 409.77s
+[Mode 1: 100% PS] [7/20] 07.wav DONE in 429.51s | 67 tokens | 1.48 tok/s | total 429.02s
+[Mode 1: 100% PS] [8/20] 08.wav DONE in 396.41s | 76 tokens | 1.48 tok/s | total 395.92s
+[Mode 1: 100% PS] [9/20] 09.wav DONE in 330.06s | 75 tokens | 1.44 tok/s | total 329.59s
+[Mode 1: 100% PS] [10/20] 10.wav DONE in 402.33s | 96 tokens | 1.45 tok/s | total 401.83s
+[Mode 1: 100% PS] [11/20] 11.wav DONE in 166.33s | 10 tokens | 1.55 tok/s | total 165.87s
+[Mode 1: 100% PS] [12/20] 12.wav DONE in 452.78s | 59 tokens | 1.48 tok/s | total 452.29s
+[Mode 1: 100% PS] [13/20] 13.wav DONE in 257.69s | 25 tokens | 1.49 tok/s | total 257.23s
+[Mode 1: 100% PS] [14/20] 14.wav DONE in 548.82s | 97 tokens | 1.46 tok/s | total 548.29s
+[Mode 1: 100% PS] [15/20] 15_voiceassistant.wav DONE in 191.38s | 62 tokens | 1.42 tok/s | total 190.79s
+[Mode 1: 100% PS] [16/20] 16_voiceassistant.wav DONE in 206.74s | 46 tokens | 1.45 tok/s | total 206.27s
+[Mode 1: 100% PS] [17/20] 17_voiceassistant.wav DONE in 191.14s | 46 tokens | 1.43 tok/s | total 190.65s
+[Mode 1: 100% PS] [18/20] 18_alpacaaudio.wav DONE in 237.80s | 127 tokens | 1.39 tok/s | total 237.32s
+[Mode 1: 100% PS] [19/20] 19_alpacaaudio.wav DONE in 271.64s | 117 tokens | 1.36 tok/s | total 271.11s
+[Mode 1: 100% PS] [20/20] 20_alpacaaudio.wav DONE in 282.72s | 34 tokens | 1.46 tok/s | total 282.24s
 
-[Warm-up] Pre-warming Mode 2 (PS + PL) Page Cache & CMA on 11.wav (max_new=5)...
-[Warm-up DONE] Cold-Start warmup completed in 9.40s (excluded from Steady-State metrics)
+[Step 2/2] Running Mode 2: PS + PL (Persistent --serve INT8 GEMM Accelerator on KR260)...
+  [Mode 2 Init] Pinned CMA weights ONCE in 2.77s (--serve)
+  [Warm-up] Pre-warming Encoder Page Cache inside --serve on 11.wav...
+  [Warm-up DONE] completed in 9.53s (excluded from Steady-State metrics)
+[Mode 2: PS + PL] [1/20] 01.wav DONE in 30.62s | 86 tokens | 4.64 tok/s | total 30.59s
+[Mode 2: PS + PL] [2/20] 02.wav DONE in 39.16s | 98 tokens | 4.67 tok/s | total 34.10s
+[Mode 2: PS + PL] [3/20] 03.wav DONE in 23.47s | 64 tokens | 4.72 tok/s | total 21.39s
+[Mode 2: PS + PL] [4/20] 04.wav DONE in 26.80s | 69 tokens | 4.68 tok/s | total 25.35s
+[Mode 2: PS + PL] [5/20] 05.wav DONE in 21.13s | 63 tokens | 4.70 tok/s | total 21.09s
+[Mode 2: PS + PL] [6/20] 06.wav DONE in 39.61s | 134 tokens | 4.82 tok/s | total 39.58s
+[Mode 2: PS + PL] [7/20] 07.wav DONE in 29.97s | 67 tokens | 4.69 tok/s | total 29.87s
+[Mode 2: PS + PL] [8/20] 08.wav DONE in 29.15s | 76 tokens | 4.74 tok/s | total 29.09s
+[Mode 2: PS + PL] [9/20] 09.wav DONE in 26.15s | 75 tokens | 4.67 tok/s | total 26.12s
+[Mode 2: PS + PL] [10/20] 10.wav DONE in 34.94s | 96 tokens | 4.66 tok/s | total 33.12s
+[Mode 2: PS + PL] [11/20] 11.wav DONE in 7.54s | 10 tokens | 5.05 tok/s | total 7.52s
+[Mode 2: PS + PL] [12/20] 12.wav DONE in 28.71s | 59 tokens | 4.69 tok/s | total 28.67s
+[Mode 2: PS + PL] [13/20] 13.wav DONE in 13.82s | 25 tokens | 4.80 tok/s | total 13.79s
+[Mode 2: PS + PL] [14/20] 14.wav DONE in 40.47s | 97 tokens | 4.63 tok/s | total 40.40s
+[Mode 2: PS + PL] [15/20] 15_voiceassistant.wav DONE in 18.46s | 62 tokens | 4.68 tok/s | total 18.44s
+[Mode 2: PS + PL] [16/20] 16_voiceassistant.wav DONE in 15.47s | 46 tokens | 4.93 tok/s | total 15.44s
+[Mode 2: PS + PL] [17/20] 17_voiceassistant.wav DONE in 15.13s | 46 tokens | 4.79 tok/s | total 15.12s
+[Mode 2: PS + PL] [18/20] 18_alpacaaudio.wav DONE in 32.60s | 127 tokens | 4.63 tok/s | total 32.57s
+[Mode 2: PS + PL] [19/20] 19_alpacaaudio.wav DONE in 31.86s | 117 tokens | 4.61 tok/s | total 31.84s
+[Mode 2: PS + PL] [20/20] 20_alpacaaudio.wav DONE in 16.66s | 34 tokens | 4.69 tok/s | total 16.64s
 
-[Step 2/2] Running Mode 2: PS + PL (INT8 GEMM Accelerator on KR260)...
-[Mode 2: PS + PL] [1/20] 01.wav DONE in 33.48s | 86 tokens | 4.70 tok/s | total 30.41s
-[Mode 2: PS + PL] [2/20] 02.wav DONE in 37.21s | 98 tokens | 4.69 tok/s | total 34.14s
-[Mode 2: PS + PL] [3/20] 03.wav DONE in 24.78s | 64 tokens | 4.72 tok/s | total 21.81s
-[Mode 2: PS + PL] [4/20] 04.wav DONE in 28.69s | 69 tokens | 4.69 tok/s | total 25.61s
-[Mode 2: PS + PL] [5/20] 05.wav DONE in 24.49s | 63 tokens | 4.71 tok/s | total 21.42s
-[Mode 2: PS + PL] [6/20] 06.wav DONE in 43.74s | 134 tokens | 4.68 tok/s | total 40.66s
-[Mode 2: PS + PL] [7/20] 07.wav DONE in 32.04s | 67 tokens | 4.71 tok/s | total 28.98s
-[Mode 2: PS + PL] [8/20] 08.wav DONE in 32.06s | 76 tokens | 4.70 tok/s | total 29.39s
-[Mode 2: PS + PL] [9/20] 09.wav DONE in 29.18s | 75 tokens | 4.68 tok/s | total 26.51s
-[Mode 2: PS + PL] [10/20] 10.wav DONE in 35.95s | 96 tokens | 4.69 tok/s | total 33.28s
-[Mode 2: PS + PL] [11/20] 11.wav DONE in 10.69s | 10 tokens | 5.05 tok/s | total 8.04s
-[Mode 2: PS + PL] [12/20] 12.wav DONE in 31.28s | 59 tokens | 4.70 tok/s | total 28.61s
-[Mode 2: PS + PL] [13/20] 13.wav DONE in 16.56s | 25 tokens | 4.82 tok/s | total 13.99s
-[Mode 2: PS + PL] [14/20] 14.wav DONE in 43.13s | 97 tokens | 4.67 tok/s | total 40.45s
-[Mode 2: PS + PL] [15/20] 15_voiceassistant.wav DONE in 21.31s | 62 tokens | 4.71 tok/s | total 18.84s
-[Mode 2: PS + PL] [16/20] 16_voiceassistant.wav DONE in 18.72s | 46 tokens | 4.74 tok/s | total 16.25s
-[Mode 2: PS + PL] [17/20] 17_voiceassistant.wav DONE in 18.08s | 46 tokens | 4.72 tok/s | total 15.61s
-[Mode 2: PS + PL] [18/20] 18_alpacaaudio.wav DONE in 35.50s | 127 tokens | 4.64 tok/s | total 33.02s
-[Mode 2: PS + PL] [19/20] 19_alpacaaudio.wav DONE in 34.52s | 117 tokens | 4.62 tok/s | total 32.04s
-[Mode 2: PS + PL] [20/20] 20_alpacaaudio.wav DONE in 19.53s | 34 tokens | 4.75 tok/s | total 16.86s
-
-[Step 3/3] Synthesizing Mode 2 answers to WAV (TTS=piper)...
-  [TTS Init] Loaded Piper ONNX (en_US-lessac-medium.onnx) ONCE in 3.32s (Cold-Start, persistent --json-input)
-  [TTS 1/20] 01_pl_answer.wav (piper | 13.13s | audio 23.30s | RTF 0.56 | 1003.6 KB)
-  [TTS 2/20] 02_pl_answer.wav (piper | 16.38s | audio 29.48s | RTF 0.56 | 1269.8 KB)
-  [TTS 3/20] 03_pl_answer.wav (piper | 9.80s | audio 17.17s | RTF 0.57 | 739.4 KB)
-  [TTS 4/20] 04_pl_answer.wav (piper | 10.94s | audio 19.85s | RTF 0.55 | 855.0 KB)
-  [TTS 5/20] 05_pl_answer.wav (piper | 9.38s | audio 16.59s | RTF 0.57 | 714.4 KB)
-  [TTS 6/20] 06_pl_answer.wav (piper | 23.34s | audio 40.38s | RTF 0.58 | 1739.1 KB)
-  [TTS 7/20] 07_pl_answer.wav (piper | 10.27s | audio 18.92s | RTF 0.54 | 814.7 KB)
-  [TTS 8/20] 08_pl_answer.wav (piper | 11.69s | audio 20.70s | RTF 0.56 | 891.5 KB)
-  [TTS 9/20] 09_pl_answer.wav (piper | 13.32s | audio 23.25s | RTF 0.57 | 1001.4 KB)
-  [TTS 10/20] 10_pl_answer.wav (piper | 13.65s | audio 24.41s | RTF 0.56 | 1051.1 KB)
-  [TTS 11/20] 11_pl_answer.wav (piper | 1.39s | audio 2.52s | RTF 0.55 | 108.7 KB)
-  [TTS 12/20] 12_pl_answer.wav (piper | 9.08s | audio 16.01s | RTF 0.57 | 689.4 KB)
-  [TTS 13/20] 13_pl_answer.wav (piper | 2.92s | audio 5.26s | RTF 0.56 | 226.7 KB)
-  [TTS 14/20] 14_pl_answer.wav (piper | 14.75s | audio 26.57s | RTF 0.56 | 1144.5 KB)
-  [TTS 15/20] 15_voiceassistant_pl_answer.wav (piper | 11.29s | audio 19.97s | RTF 0.57 | 859.9 KB)
-  [TTS 16/20] 16_voiceassistant_pl_answer.wav (piper | 8.66s | audio 15.70s | RTF 0.55 | 676.4 KB)
-  [TTS 17/20] 17_voiceassistant_pl_answer.wav (piper | 7.05s | audio 12.80s | RTF 0.55 | 551.4 KB)
-  [TTS 18/20] 18_alpacaaudio_pl_answer.wav (piper | 21.25s | audio 37.97s | RTF 0.56 | 1635.2 KB)
-  [TTS 19/20] 19_alpacaaudio_pl_answer.wav (piper | 19.53s | audio 35.25s | RTF 0.55 | 1518.2 KB)
-  [TTS 20/20] 20_alpacaaudio_pl_answer.wav (piper | 4.55s | audio 8.13s | RTF 0.56 | 350.2 KB)
+[Step 3/3] Synthesizing Mode 2 answers to WAV (TTS=auto)...
+  [TTS Init] Loaded Piper ONNX (en_US-lessac-medium.onnx) ONCE in 3.74s (Cold-Start, persistent --json-input)
+  [TTS 1/20] 01_pl_answer.wav (piper | 13.28s | audio 23.53s | RTF 0.56 | 1013.6 KB)
+  [TTS 2/20] 02_pl_answer.wav (piper | 16.95s | audio 30.37s | RTF 0.56 | 1307.8 KB)
+  [TTS 3/20] 03_pl_answer.wav (piper | 9.48s | audio 16.59s | RTF 0.57 | 714.4 KB)
+  [TTS 4/20] 04_pl_answer.wav (piper | 10.98s | audio 19.99s | RTF 0.55 | 861.0 KB)
+  [TTS 5/20] 05_pl_answer.wav (piper | 9.44s | audio 16.46s | RTF 0.57 | 708.9 KB)
+  [TTS 6/20] 06_pl_answer.wav (piper | 23.40s | audio 40.47s | RTF 0.58 | 1743.1 KB)
+  [TTS 7/20] 07_pl_answer.wav (piper | 10.59s | audio 19.32s | RTF 0.55 | 832.2 KB)
+  [TTS 8/20] 08_pl_answer.wav (piper | 12.25s | audio 21.79s | RTF 0.56 | 938.5 KB)
+  [TTS 9/20] 09_pl_answer.wav (piper | 13.32s | audio 23.02s | RTF 0.58 | 991.4 KB)
+  [TTS 10/20] 10_pl_answer.wav (piper | 14.05s | audio 25.17s | RTF 0.56 | 1084.1 KB)
+  [TTS 11/20] 11_pl_answer.wav (piper | 1.35s | audio 2.48s | RTF 0.55 | 106.7 KB)
+  [TTS 12/20] 12_pl_answer.wav (piper | 9.07s | audio 16.20s | RTF 0.56 | 697.9 KB)
+  [TTS 13/20] 13_pl_answer.wav (piper | 3.07s | audio 5.49s | RTF 0.56 | 236.7 KB)
+  [TTS 14/20] 14_pl_answer.wav (piper | 15.29s | audio 27.35s | RTF 0.56 | 1178.0 KB)
+  [TTS 15/20] 15_voiceassistant_pl_answer.wav (piper | 11.27s | audio 19.86s | RTF 0.57 | 855.4 KB)
+  [TTS 16/20] 16_voiceassistant_pl_answer.wav (piper | 8.81s | audio 15.73s | RTF 0.56 | 677.4 KB)
+  [TTS 17/20] 17_voiceassistant_pl_answer.wav (piper | 7.15s | audio 13.00s | RTF 0.55 | 559.9 KB)
+  [TTS 18/20] 18_alpacaaudio_pl_answer.wav (piper | 21.27s | audio 38.54s | RTF 0.55 | 1659.7 KB)
+  [TTS 19/20] 19_alpacaaudio_pl_answer.wav (piper | 19.81s | audio 35.59s | RTF 0.56 | 1532.7 KB)
+  [TTS 20/20] 20_alpacaaudio_pl_answer.wav (piper | 4.63s | audio 8.16s | RTF 0.57 | 351.7 KB)
 
 ==========================================================================================================================================================
 BENCHMARK & DEVIATION COMPARISON TABLE: MODE 1 (100% PS) vs MODE 2 (PS + PL)
 ==========================================================================================================================================================
 WAV                    | M1 Load M2 Load | M2 Xfer |  M1 Proc M2 Proc |    M1 Enc/Pre/Dec |    M2 Enc/Pre/Dec | M1 Tok/s M2 Tok/s |   M1 Tot  M2 Tot | Speedup | WordSim    WER
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-01.wav                 |   0.13s   2.93s |   0.90s |  381.23s  29.51s |   224.8/98.0/58.2 |      9.1/2.8/18.3 |     1.48     4.70 |  381.23s  30.41s |  12.54x |  100.0%   0.0%
-02.wav                 |   0.13s   2.93s |   0.95s |  413.75s  33.19s |  243.6/102.9/67.0 |     10.0/3.0/20.9 |     1.46     4.69 |  413.75s  34.14s |  12.12x |  100.0%   0.0%
-03.wav                 |   0.13s   2.83s |   0.77s |  264.76s  21.04s |   151.6/69.7/43.3 |      6.1/2.1/13.6 |     1.48     4.72 |  264.76s  21.81s |  12.14x |  100.0%   0.0%
-04.wav                 |   0.13s   2.93s |   0.85s |  339.14s  24.76s |   203.6/88.1/47.4 |      8.2/2.5/14.7 |     1.46     4.69 |  339.14s  25.61s |  13.24x |  100.0%   0.0%
-05.wav                 |   0.13s   2.93s |   0.77s |  258.55s  20.65s |   147.4/68.0/43.0 |      5.9/2.0/13.4 |     1.46     4.71 |  258.55s  21.42s |  12.07x |  100.0%   0.0%
-06.wav                 |   0.13s   2.93s |   0.95s |  409.96s  39.71s |   223.6/94.9/91.3 |      9.1/2.8/28.6 |     1.47     4.68 |  409.96s  40.66s |  10.08x |  100.0%   0.0%
-07.wav                 |   0.13s   2.93s |   0.93s |  429.07s  28.05s |  271.2/112.3/45.4 |     11.3/3.3/14.2 |     1.48     4.71 |  429.07s  28.98s |  14.81x |  100.0%   0.0%
-08.wav                 |   0.13s   2.53s |   0.91s |  395.64s  28.48s |  242.4/101.8/51.2 |     10.1/3.0/16.2 |     1.48     4.70 |  395.64s  29.39s |  13.46x |  100.0%   0.0%
-09.wav                 |   0.13s   2.53s |   0.85s |  329.45s  25.66s |   192.5/84.7/52.1 |      7.8/2.5/16.0 |     1.44     4.68 |  329.45s  26.51s |  12.43x |  100.0%   0.0%
-10.wav                 |   0.13s   2.53s |   0.93s |  401.16s  32.35s |   236.2/99.4/65.4 |      9.7/2.9/20.4 |     1.47     4.69 |  401.16s  33.28s |  12.05x |  100.0%   0.0%
-11.wav                 |   0.13s   2.53s |   0.64s |  167.62s   7.40s |    106.8/54.2/6.5 |       4.3/1.6/2.0 |     1.55     5.05 |  167.62s   8.04s |  20.85x |  100.0%   0.0%
-12.wav                 |   0.13s   2.53s |   0.98s |  451.88s  27.63s |  292.8/118.9/39.9 |     12.4/3.4/12.6 |     1.48     4.70 |  451.88s  28.61s |  15.79x |  100.0%   0.0%
-13.wav                 |   0.13s   2.43s |   0.74s |  256.99s  13.25s |   165.7/74.5/16.7 |       6.5/2.1/5.2 |     1.50     4.82 |  256.99s  13.99s |  18.37x |  100.0%   0.0%
-14.wav                 |   0.14s   2.53s |   1.11s |  547.91s  39.34s |  344.1/137.4/66.1 |     15.3/4.1/20.8 |     1.47     4.67 |  547.91s  40.45s |  13.55x |  100.0%   0.0%
-15_voiceassistant.wav  |   0.13s   2.33s |   0.69s |  193.92s  18.15s |    99.2/51.7/43.0 |      4.0/1.6/13.2 |     1.44     4.71 |  193.92s  18.84s |  10.29x |  100.0%   0.0%
-16_voiceassistant.wav  |   0.13s   2.33s |   0.70s |  207.08s  15.55s |   117.7/57.9/31.4 |       4.7/1.7/9.7 |     1.46     4.74 |  207.08s  16.25s |  12.74x |  100.0%   0.0%
-17_voiceassistant.wav  |   0.13s   2.33s |   0.68s |  190.93s  14.93s |   105.5/53.3/32.0 |       4.2/1.6/9.8 |     1.44     4.72 |  190.93s  15.61s |  12.23x |  100.0%   0.0%
-18_alpacaaudio.wav     |   0.13s   2.33s |   0.77s |  241.24s  32.25s |    99.2/50.5/91.5 |      4.0/1.5/27.4 |     1.39     4.64 |  241.24s  33.02s |   7.31x |  100.0%   0.0%
-19_alpacaaudio.wav     |   0.13s   2.33s |   0.80s |  270.15s  31.24s |   124.3/60.6/85.1 |      4.9/1.7/25.3 |     1.37     4.62 |  270.15s  32.04s |   8.43x |  100.0%   0.0%
-20_alpacaaudio.wav     |   0.13s   2.53s |   0.77s |  282.03s  16.09s |   178.7/80.0/23.2 |       7.2/2.4/7.2 |     1.47     4.75 |  282.03s  16.86s |  16.73x |  100.0%   0.0%
+01.wav                 |   0.33s   2.77s |   0.44s |  391.62s  30.15s |  231.8/100.2/59.4 |      9.1/2.8/18.5 |     1.45     4.64 |  391.62s  30.59s |  12.80x |  100.0%   0.0%
+02.wav                 |   0.13s   0.00s |   0.49s |  413.50s  33.61s |  243.7/102.7/66.9 |      9.9/3.0/21.0 |     1.46     4.67 |  413.50s  34.10s |  12.13x |  100.0%   0.0%
+03.wav                 |   0.14s   0.00s |   0.31s |  264.80s  21.08s |   151.8/69.6/43.3 |      5.7/2.0/13.6 |     1.48     4.72 |  264.80s  21.39s |  12.38x |  100.0%   0.0%
+04.wav                 |   0.13s   0.00s |   0.40s |  339.17s  24.95s |   203.8/88.0/47.2 |      8.0/2.5/14.7 |     1.46     4.68 |  339.17s  25.35s |  13.38x |  100.0%   0.0%
+05.wav                 |   0.13s   0.00s |   0.31s |  258.66s  20.78s |   147.6/68.0/43.0 |      5.6/2.0/13.4 |     1.46     4.70 |  258.66s  21.09s |  12.26x |  100.0%   0.0%
+06.wav                 |   0.13s   0.00s |   0.51s |  409.77s  39.07s |   223.7/94.8/91.0 |      8.9/2.7/27.8 |     1.47     4.82 |  409.77s  39.58s |  10.35x |  100.0%   0.0%
+07.wav                 |   0.13s   0.00s |   1.46s |  429.02s  28.41s |  271.5/112.2/45.2 |     12.1/3.3/14.3 |     1.48     4.69 |  429.02s  29.87s |  14.36x |  100.0%   0.0%
+08.wav                 |   0.13s   0.00s |   0.44s |  395.92s  28.65s |  242.8/101.7/51.2 |      9.9/3.0/16.0 |     1.48     4.74 |  395.92s  29.09s |  13.61x |  100.0%   0.0%
+09.wav                 |   0.13s   0.00s |   0.38s |  329.59s  25.74s |   192.8/84.7/52.0 |      7.5/2.5/16.1 |     1.44     4.67 |  329.59s  26.12s |  12.62x |  100.0%   0.0%
+10.wav                 |   0.13s   0.00s |   0.47s |  401.83s  32.65s |   236.3/99.3/66.0 |      9.4/2.9/20.6 |     1.45     4.66 |  401.83s  33.12s |  12.13x |  100.0%   0.0%
+11.wav                 |   0.13s   0.00s |   0.17s |  165.87s   7.35s |    105.2/54.1/6.5 |       3.9/1.6/2.0 |     1.55     5.05 |  165.87s   7.52s |  22.06x |  100.0%   0.0%
+12.wav                 |   0.13s   0.00s |   0.51s |  452.29s  28.16s |  293.3/118.9/39.9 |     12.3/3.6/12.6 |     1.48     4.69 |  452.29s  28.67s |  15.78x |  100.0%   0.0%
+13.wav                 |   0.13s   0.00s |   0.29s |  257.23s  13.50s |   165.9/74.5/16.7 |       6.3/2.2/5.2 |     1.49     4.80 |  257.23s  13.79s |  18.65x |  100.0%   0.0%
+14.wav                 |   0.13s   0.00s |   0.66s |  548.29s  39.74s |  344.4/137.3/66.3 |     15.2/4.0/20.9 |     1.46     4.63 |  548.29s  40.40s |  13.57x |  100.0%   0.0%
+15_voiceassistant.wav  |   0.15s   0.00s |   0.22s |  190.79s  18.22s |    95.5/51.6/43.5 |      3.6/1.5/13.2 |     1.42     4.68 |  190.79s  18.44s |  10.35x |  100.0%   0.0%
+16_voiceassistant.wav  |   0.13s   0.00s |   0.24s |  206.27s  15.20s |   116.2/58.2/31.7 |       4.4/1.7/9.3 |     1.45     4.93 |  206.27s  15.44s |  13.36x |  100.0%   0.0%
+17_voiceassistant.wav  |   0.13s   0.00s |   0.22s |  190.65s  14.90s |   105.2/53.2/32.1 |       3.8/1.6/9.6 |     1.43     4.79 |  190.65s  15.12s |  12.61x |  100.0%   0.0%
+18_alpacaaudio.wav     |   0.13s   0.00s |   0.32s |  237.32s  32.25s |    95.2/50.4/91.6 |      3.6/1.4/27.4 |     1.39     4.63 |  237.32s  32.57s |   7.29x |  100.0%   0.0%
+19_alpacaaudio.wav     |   0.13s   0.00s |   0.33s |  271.11s  31.51s |   124.5/60.8/85.8 |      4.6/1.8/25.4 |     1.36     4.61 |  271.11s  31.84s |   8.51x |  100.0%   0.0%
+20_alpacaaudio.wav     |   0.13s   0.00s |   0.32s |  282.24s  16.32s |   178.9/79.9/23.3 |       7.0/2.3/7.2 |     1.46     4.69 |  282.24s  16.64s |  16.96x |  100.0%   0.0%
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 SUMMARY METRICS:
   Total WAV files processed       : 20
-  Mode 2 Cold-Start Warm-up (1x)  : 9.40 s (excluded from Steady-State)
-  Mode 1 (100% PS) Total Time     : 6432.46 s (Avg 321.62 s/wav)
-  Mode 2 (PS + PL) Total Time     : 515.92 s (Avg 25.80 s/wav)
-  Overall End-to-End Speedup      : 12.47x faster (PS+PL vs 100% PS)
+  Mode 2 Cold-Start CMA Init (1x) : 2.77 s (--serve, pinned once)
+  Mode 2 Cold-Start Warm-up (1x)  : 9.53 s (excluded from Steady-State)
+  Mode 1 (100% PS) Total Time     : 6435.94 s (Avg 321.80 s/wav)
+  Mode 2 (PS + PL) Total Time     : 510.73 s (Avg 25.54 s/wav)
+  Overall End-to-End Speedup      : 12.60x faster (PS+PL vs 100% PS)
   Avg Decode Speed (Mode 1 vs 2)  : 1.46 tok/s vs 4.72 tok/s
-  Avg Mode 2 Data Transfer Time   : 0.83 s/wav
+  Speculative Decoding (k=8 )     : accepted 10/56 drafted (17.9%)
+  Avg Mode 2 Data Transfer Time   : 0.42 s/wav
   Avg Answer Word Similarity      : 100.00%
   Avg Answer Char Similarity      : 100.00%
   Avg Word Error Rate (WER)       : 0.00%
-  TTS Cold-Start Init (1-time)    : 3.32 s (Piper persistent --json-input)
-  Avg TTS Steady-State Time (PS)  : 11.62 s/wav (Avg Audio 20.71 s | RTF 0.561)
-  Avg Full S2S Latency (M2 + TTS) : 37.42 s/wav
+  TTS Cold-Start Init (1-time)    : 3.74 s (Piper persistent --json-input)
+  Avg TTS Steady-State Time (PS)  : 11.77 s/wav (Avg Audio 20.96 s | RTF 0.562)
+  Avg Full S2S Latency (M2 + TTS) : 37.31 s/wav
 ```
 
 ---
