@@ -46,6 +46,11 @@
 #define RT_HAVE_NPU 1
 #elif defined(RT_FAKE_NPU)
 #define RT_HAVE_NPU 1
+#define NPU_OUT_INT8 1
+#define NPU_OUT_INT32 2
+#define NPU_FLAG_B_PACKED 0x1u
+#define NPU_FLAG_SAT_SYM  0x2u
+#define NPU_SAT_ANY       0x80000000u
 #endif
 
 #if defined(__aarch64__)
@@ -65,6 +70,8 @@ static double now_s() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
 // ----------------------------------------------------------------------------- nhom luong (tuy chon --threads N; mac dinh 1 = khong tao luong)
 struct Pool {
     int n = 1; std::vector<std::thread> th; std::atomic<unsigned> gen{0}; std::atomic<int> done{0}; std::atomic<bool> stop{false}; const std::function<void(int)> *job = nullptr;
+    std::atomic<double> idle_spin_s{0.1};
+    void set_idle_spin(double s) { idle_spin_s.store(s > 0.0 ? s : 0.001, std::memory_order_relaxed); }
     static inline void relax() {
 #if defined(__aarch64__)
         asm volatile("yield" ::: "memory");
@@ -75,13 +82,13 @@ struct Pool {
     void start(int nt) {
         n = std::max(1, std::min(nt, 8));
         for (int id = 1; id < n; id++) th.emplace_back([this, id]() {
-            // spin thuan (ngu 40us moi lan lam vung song song sau moi luot PL mat ~150-300us de thuc day -> cham hon ca 1 luong); chi ngu khi nhan roi > 100 ms
+            // spin thuan (ngu 40us moi lan lam vung song song sau moi luot PL mat ~150-300us de thuc day -> cham hon ca 1 luong); chi ngu khi nhan roi > idle_spin_s
             unsigned seen = 0; unsigned spins = 0; double idle0 = 0;
             for (;;) {
                 unsigned g = gen.load(std::memory_order_acquire);
                 if (g == seen) {
                     if (stop.load(std::memory_order_relaxed)) return; relax();
-                    if ((++spins & 1023) == 0) { double t = now_s(); if (idle0 == 0) idle0 = t; else if (t - idle0 > 0.1) { struct timespec ts = {0, 50000}; nanosleep(&ts, nullptr); } }
+                    if ((++spins & 1023) == 0) { double t = now_s(); if (idle0 == 0) idle0 = t; else if (t - idle0 > idle_spin_s.load(std::memory_order_relaxed)) { struct timespec ts = {0, 50000}; nanosleep(&ts, nullptr); } }
                     continue;
                 }
                 seen = g; spins = 0; idle0 = 0; (*job)(id); done.fetch_add(1, std::memory_order_release);
@@ -165,10 +172,11 @@ struct Gemm {
     std::string name; int K = 0, N = 0; double sin = 0; float sin_f = 0, thr_in = 0; bool int32 = false, rowfb = false;
     std::vector<Member> mem;
     const int8_t *B = nullptr; const float *sw = nullptr, *bias = nullptr, *sout = nullptr;
+    const int32_t *qparams = nullptr;
     std::vector<int32_t> bi, mult, shift, zp; std::vector<double> rawk, sinsw;
     std::vector<int8_t> nsh8; std::vector<int16_t> zp16; std::vector<int32_t> tmax; bool neon_rq = false, tiled = false; int rq_why = 0;   // requant NEON: -shift (int8, them 8 phan tu dem), zp (int16); tmax[n] = |acc+bi| lon nhat khong bao hoa (chinh xac theo double)
     // vi tri trong NPU (cac manh theo cot N)
-    struct Piece { int n0, np; int chunk; size_t off; };
+    struct Piece { int n0, np; int chunk; size_t off; int q_chunk = -1; size_t q_off = 0; bool packed = false; bool striped4 = false; size_t off_b[4] = {0, 0, 0, 0}; };
     std::vector<Piece> pieces;
 };
 struct Attn { float sq, sk, fac, scaling; };
@@ -188,6 +196,12 @@ static void finalize_requant(Gemm &g) {
 }
 struct Pkg {
     std::string root; J man; std::map<std::string, File> files;
+    ~Pkg() {
+        for (auto &kv : files) {
+            if (kv.second.p && kv.second.p != MAP_FAILED && kv.second.n > 0)
+                munmap((void *)kv.second.p, kv.second.n);
+        }
+    }
     int layers, hid, H, Hkv, d, inter, vocab; double theta, rms_eps;
     int eos, audio_id, max_new; float penalty;
     std::vector<Gemm> g;                                    // [3*? ] llm.j.{qkv,o_proj,gate_up,down_proj} theo lop; cuoi cung lm_head
@@ -257,7 +271,7 @@ struct Pkg {
         g.sin_f = (float)g.sin; g.thr_in = (float)(127.5 * g.sin);
         if (g.int32) { const double *swd = (const double *)blob(e["sw_f64"]); g.sinsw.resize(g.N); for (int n = 0; n < g.N; n++) g.sinsw[n] = g.sin * swd[n]; }
         else {
-            const int32_t *qp = (const int32_t *)blob(e["qparams"]); g.sout = (const float *)blob(e["sout"]);
+            const int32_t *qp = (const int32_t *)blob(e["qparams"]); g.qparams = qp; g.sout = (const float *)blob(e["sout"]);
             g.bi.resize(g.N); g.mult.resize(g.N); g.shift.resize(g.N); g.zp.resize(g.N); g.rawk.resize(g.N);
             for (int n = 0; n < g.N; n++) { g.bi[n] = qp[4 * n]; g.mult[n] = qp[4 * n + 1]; g.shift[n] = qp[4 * n + 2]; g.zp[n] = qp[4 * n + 3]; g.rawk[n] = g.sin * (double)g.sw[n] / (double)g.sout[n]; }
             finalize_requant(g);
@@ -273,7 +287,11 @@ static float half2f(uint16_t h) {
 }
 
 // ----------------------------------------------------------------------------- backend GEMM INT8 -> INT32
-struct Stats { double t_dyn = 0, pl_wall = 0, pl_hw = 0, ps_rq = 0, ps_i32 = 0, ps_dig = 0, ps_pre = 0; long calls = 0, rows_dig = 0, rows_sat = 0, passes = 0; };
+struct Stats {
+    double t_dyn = 0, pl_wall = 0, pl_hw = 0, ps_rq = 0, ps_i32 = 0, ps_dig = 0, ps_pre = 0;
+    long calls = 0, rows_dig = 0, rows_sat = 0, passes = 0;
+    uint64_t cyc_busy = 0, cyc_fetch_b = 0, cyc_wait_gbuf = 0, cyc_drain = 0, cyc_core_run = 0;
+};
 static Stats ST;
 
 struct Backend {
@@ -282,8 +300,17 @@ struct Backend {
     virtual void set_max_m(int) {}
     virtual void set_poll_us(int) {}
     virtual void hint_next_dyn(const Gemm *) {}
+    virtual bool has_hw_requant() const { return false; }
+    virtual bool has_perf_counters() const { return false; }
+    virtual bool prefer_no_spec() const { return false; }
+    virtual double pl_mhz() const { return 200.0; }
     // C [M][N] int32 = A [M][K] int8 x B[K][N]
     virtual void gemm32(Gemm &g, const int8_t *A, int M, int32_t *C) = 0;
+    // Tier 1 (#7): C8 [M][N] int8 = requant(A*B) tren PL + co bao hoa theo tung hang (row_sat[0..M-1])
+    virtual bool gemm8_sat(Gemm &, const int8_t *, int, int8_t *, uint8_t *, bool *) { return false; }
+    // Level 3B (FQ-BERT/LL-ViT): GEMM INT8->INT32 thô trực tiếp cho Encoder Attention (Q*K^T, P*V) trên lõi 16x16 PL
+    virtual bool has_raw_gemm32() const { return false; }
+    virtual bool gemm32_raw(const int8_t *, const int8_t *, int, int, int, int32_t *, bool) { return false; }
 };
 struct SoftBackend : Backend {
     void gemm32(Gemm &g, const int8_t *A, int M, int32_t *C) override {
@@ -293,10 +320,34 @@ struct SoftBackend : Backend {
             for (int k = 0; k < K; k++) { int a = A[(size_t)m * K + k]; if (!a) continue; const int8_t *b = g.B + (size_t)k * N; for (int n = 0; n < N; n++) c[n] += a * b[n]; }
         }
     }
+    bool gemm32_raw(const int8_t *A, const int8_t *B, int M, int K, int N, int32_t *C, bool b_packed) override {
+        std::vector<int8_t> Bu;
+        const int8_t *Br = B;
+        if (b_packed) {
+            Bu.assign((size_t)K * N, 0);
+            const int8_t *src = B;
+            for (int nb = 0; nb < (N + 255) / 256; nb++) {
+                const int cn0 = nb * 256, nv = std::min(256, N - cn0), nbtt = (nv + 15) & ~15;
+                for (int kb = 0; kb < (K + 255) / 256; kb++) {
+                    const int rk0 = kb * 256, kv = std::min(256, K - rk0);
+                    for (int rk = 0; rk < kv; rk++) {
+                        memcpy(&Bu[(size_t)(rk0 + rk) * N + cn0], src, (size_t)nv);
+                        src += nbtt;
+                    }
+                }
+            }
+            Br = Bu.data();
+        }
+        for (int m = 0; m < M; m++) {
+            int32_t *c = C + (size_t)m * N; memset(c, 0, sizeof(int32_t) * N);
+            for (int k = 0; k < K; k++) { int a = A[(size_t)m * K + k]; if (!a) continue; const int8_t *b = Br + (size_t)k * N; for (int n = 0; n < N; n++) c[n] += a * b[n]; }
+        }
+        return true;
+    }
 };
 
 #ifdef RT_HAVE_NPU
-struct Chunk { uint8_t *va; uint64_t pa; size_t size, used; int fd; };
+struct Chunk { uint8_t *va = nullptr; uint64_t pa = 0; size_t size = 0, used = 0; int fd = -1; };
 struct NpuBackend : Backend {
     std::vector<Chunk> chunks; size_t chunk_bytes = 32u << 20;
     volatile uint32_t *regs = nullptr; int memfd = -1;
@@ -307,10 +358,81 @@ struct NpuBackend : Backend {
     // Ping-pong 2 slot CMA dong cho encoder: chong lap memcpy + dc cvac cua GEMM ke tiep trong luc PL dang tinh
     Chunk dyn[2]{}; const Gemm *dyn_owner[2] = {nullptr, nullptr}; int dyn_cur = 0; bool dyn_dual = false; size_t dyn_bytes = 0;
     const Gemm *next_dyn_hint = nullptr;
+    // Tier 1 / Level 2 / Level 3A auto-detect (0x0007_0001 / 0x0008_0001 / 0x0009_0001)
+    uint32_t hw_ver = 0;
+    bool tier1_hw = false, tier2_hw = false, tier3_hw = false, use_packed_b = false, use_hw_requant = false, use_gemv64 = false;
+    double pl_clk_mhz = 200.0;
 
     void set_max_m(int m) override { if (m >= 16 && m <= 512) max_m = m; }
-    void set_poll_us(int us) override { poll_us = std::max(0, us); }
+    void set_poll_us(int us) override { poll_us = std::max(0, us); if (poll_us > 0) POOL.set_idle_spin(0.001); }
+    static void cma_free(Chunk &c) {
+#ifdef RT_FAKE_NPU
+        if (c.va) free(c.va);
+#else
+        if (c.va && c.va != MAP_FAILED && c.size > 0) munmap(c.va, c.size);
+        if (c.fd >= 0) close(c.fd);
+#endif
+        c.va = nullptr; c.pa = 0; c.size = 0; c.used = 0; c.fd = -1;
+    }
+    ~NpuBackend() override {
+        cma_free(dyn[0]);
+        cma_free(dyn[1]);
+        cma_free(scr);
+        for (auto &c : chunks) cma_free(c);
+        chunks.clear();
+#ifndef RT_FAKE_NPU
+        if (regs && regs != (volatile uint32_t *)MAP_FAILED) munmap((void *)regs, 0x1000);
+        if (memfd >= 0) close(memfd);
+#endif
+        regs = nullptr; memfd = -1;
+    }
     void hint_next_dyn(const Gemm *g) override { next_dyn_hint = g; }
+    bool has_hw_requant() const override { return use_hw_requant; }
+    bool has_perf_counters() const override { return tier1_hw; }
+    bool prefer_no_spec() const override { return use_gemv64; }
+    double pl_mhz() const override { return pl_clk_mhz; }
+    bool has_raw_gemm32() const override { return dyn_bytes > 0; }
+
+    // Dong goi B[K][N] (manh [n0 .. n0+np)) sang bo cuc 4-port vertical-strip B0..B3 cho Level 2 Option 2B
+    // (0 extra CMA khi np chia het 64: dung chung giua 64-MAC GEMV Decode va 16x16 Prefill b_striped=1)
+    static void pack_b_striped_4p(uint8_t *dst[4], const int8_t *src, int K, int N_full, int n0_piece, int np) {
+        const int n64 = (np + 63) / 64;
+        for (int ng = 0; ng < n64; ng++) {
+            for (int p = 0; p < 4; p++) {
+                uint8_t *dp = dst[p] + (size_t)ng * (size_t)K * 16;
+                const int col0 = ng * 64 + p * 16;
+                const int rem = np - col0;
+                if (rem >= 16) {
+                    const int8_t *sp = src + (size_t)n0_piece + col0;
+                    for (int k = 0; k < K; k++) memcpy(dp + (size_t)k * 16, sp + (size_t)k * N_full, 16);
+                } else if (rem > 0) {
+                    const int8_t *sp = src + (size_t)n0_piece + col0;
+                    for (int k = 0; k < K; k++) {
+                        memcpy(dp + (size_t)k * 16, sp + (size_t)k * N_full, (size_t)rem);
+                        memset(dp + (size_t)k * 16 + rem, 0, (size_t)(16 - rem));
+                    }
+                } else {
+                    memset(dp, 0, (size_t)K * 16);
+                }
+            }
+        }
+    }
+
+    // Dong goi B[K][N] (manh [n0 .. n0+np)) sang bo cuc block-major (nb, kb) 64 KB phang khop 1 lenh MM2S cua Tier 1
+    static void pack_b_block_major(uint8_t *dst, const int8_t *src, int K, int N_full, int n0_piece, int np) {
+        const int n_blks = (np + 255) / 256, k_blks = (K + 255) / 256;
+        for (int nb = 0; nb < n_blks; nb++) {
+            const int cn0 = nb * 256, nv = std::min(256, np - cn0), nbtt = (int)up16(nv);
+            for (int kb = 0; kb < k_blks; kb++) {
+                const int rk0 = kb * 256, kv = std::min(256, K - rk0);
+                for (int rk = 0; rk < kv; rk++) {
+                    memcpy(dst, src + (size_t)(rk0 + rk) * N_full + n0_piece + cn0, (size_t)nv);
+                    if (nbtt > nv) memset(dst + nv, 0, (size_t)(nbtt - nv));
+                    dst += nbtt;
+                }
+            }
+        }
+    }
 
     static int cma_alloc(Chunk &c, size_t len) {
 #ifdef RT_FAKE_NPU
@@ -328,17 +450,18 @@ struct NpuBackend : Backend {
         if (rc < 0) { fprintf(stderr, "[npu] cap %zu MB tu CMA that bai: %s\n", len >> 20, strerror(errno)); return -1; }
         c.fd = (int)a.fd; c.size = len; c.used = 0;
         c.va = (uint8_t *)mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, c.fd, 0);
-        if (c.va == MAP_FAILED) { perror("[npu] mmap dma-buf"); close(c.fd); return -1; }
+        if (c.va == MAP_FAILED) { perror("[npu] mmap dma-buf"); close(c.fd); c.va = nullptr; c.fd = -1; return -1; }
         memset(c.va, 0, len);
-        int pm = open("/proc/self/pagemap", O_RDONLY); if (pm < 0) { perror("[npu] pagemap"); return -1; }
+        int pm = open("/proc/self/pagemap", O_RDONLY);
+        if (pm < 0) { perror("[npu] pagemap"); cma_free(c); return -1; }
         size_t np = len >> 12; std::vector<uint64_t> ent(np);
         ssize_t got = pread(pm, ent.data(), np * 8, (off_t)(((uintptr_t)c.va >> 12) * 8)); close(pm);
-        if (got != (ssize_t)(np * 8)) { fprintf(stderr, "[npu] doc pagemap that bai\n"); return -1; }
+        if (got != (ssize_t)(np * 8)) { fprintf(stderr, "[npu] doc pagemap that bai\n"); cma_free(c); return -1; }
         uint64_t pfn0 = ent[0] & ((1ULL << 55) - 1); bool good = (ent[0] >> 63) && pfn0;
         for (size_t i = 1; good && i < np; i++) { uint64_t pfn = ent[i] & ((1ULL << 55) - 1); if (!(ent[i] >> 63) || pfn != pfn0 + i) good = false; }
-        if (!good) { fprintf(stderr, "[npu] buffer khong lien tuc / pagemap khong cho PFN (can root)\n"); return -1; }
+        if (!good) { fprintf(stderr, "[npu] buffer khong lien tuc / pagemap khong cho PFN (can root)\n"); cma_free(c); return -1; }
         c.pa = pfn0 << 12;
-        if (c.pa + len > (1ULL << 32)) { fprintf(stderr, "[npu] buffer vuot 4 GiB\n"); return -1; }
+        if (c.pa + len > 0x80000000ULL) { fprintf(stderr, "[npu] buffer o 0x%llx vuot 2 GiB (DDR_LOW)\n", (unsigned long long)c.pa); cma_free(c); return -1; }
         npu_cache_flush_inv(c.va, len);
         return 0;
 #endif
@@ -360,6 +483,21 @@ struct NpuBackend : Backend {
 
     void prepare(Pkg &P) override {
         if (open_regs() < 0) exit(2);
+#ifndef RT_FAKE_NPU
+        hw_ver = regs[NPU_REG_VERSION];
+        tier1_hw = (hw_ver >= NPU_HW_VER_TIER1) && !getenv("RT_NO_TIER1");
+        tier2_hw = (hw_ver >= NPU_HW_VER_TIER2) && !getenv("RT_NO_TIER2");
+        tier3_hw = (hw_ver >= NPU_HW_VER_TIER3) && !getenv("RT_NO_TIER3");
+        use_packed_b   = tier1_hw && !getenv("RT_NO_PACKED_B");
+        use_hw_requant = tier1_hw && !getenv("RT_NO_HW_REQUANT");
+        use_gemv64     = tier2_hw && !getenv("RT_NO_GEMV64");
+        pl_clk_mhz     = tier3_hw ? 250.0 : 200.0;
+        if (const char *em = getenv("RT_PL_MHZ")) { double v = atof(em); if (v >= 50.0 && v <= 500.0) pl_clk_mhz = v; }
+        fprintf(stderr, "[npu] hw_version 0x%08x -> %s @ %.0f MHz (gemv64=%d, packed_B=%d, hw_requant=%d, perf_cnt=%d)\n",
+                hw_ver,
+                (hw_ver >= NPU_HW_VER_TIER3_1) ? "Level 3A (v9.2)" : (tier3_hw ? "Level 3A (v9.1)" : (tier2_hw ? "Level 2 Opt2B (v8.1)" : (tier1_hw ? "Tier 1 (v7.1)" : "legacy (v6)"))),
+                pl_clk_mhz, (int)use_gemv64, (int)use_packed_b, (int)use_hw_requant, (int)tier1_hw);
+#endif
         // 1) chia cac GEMM thanh manh (lm_head chia theo cot), tinh scratch can dung
         int max_np_dense = 0;
         for (auto &g : P.g) {
@@ -401,27 +539,70 @@ struct NpuBackend : Backend {
         double t0 = now_s(); size_t total = 0; int lastpct = -1; size_t need = 0;
         for (auto &g : P.g) need += (size_t)g.K * g.N;
         for (auto &g : P.g) for (auto &pc : g.pieces) {
-            size_t bytes = (size_t)g.K * pc.np; size_t al = up4k(bytes);
+            bool do_strip4 = use_gemv64 && (g.K <= 8192);
+            size_t n64 = (size_t)((pc.np + 63) / 64);
+            size_t port_bytes = n64 * (size_t)g.K * 16;
+            size_t bytes = do_strip4 ? (4 * port_bytes) : ((size_t)g.K * pc.np);
+            size_t al = up4k(bytes);
             int ci = -1; for (size_t i = 0; i < chunks.size(); i++) if (chunks[i].size - chunks[i].used >= al) { ci = (int)i; break; }
             if (ci < 0) { Chunk c{}; size_t len = std::max(chunk_bytes, al); if (cma_alloc(c, len) < 0) { fprintf(stderr, "[npu] het CMA sau %.0f MB / can ~%.0f MB trong so\n", total / 1048576.0, need / 1048576.0); exit(2); } chunks.push_back(c); ci = (int)chunks.size() - 1; }
             Chunk &c = chunks[ci]; pc.chunk = ci; pc.off = c.used; c.used += al;
-            for (int k = 0; k < g.K; k++) memcpy(c.va + pc.off + (size_t)k * pc.np, g.B + (size_t)k * g.N + pc.n0, pc.np);
+            pc.striped4 = do_strip4; pc.packed = (!do_strip4) && use_packed_b;
+            if (pc.striped4) {
+                uint8_t *dst4[4];
+                for (int p = 0; p < 4; p++) { pc.off_b[p] = pc.off + (size_t)p * port_bytes; dst4[p] = c.va + pc.off_b[p]; }
+                pack_b_striped_4p(dst4, g.B, g.K, g.N, pc.n0, pc.np);
+            } else if (pc.packed) {
+                pack_b_block_major(c.va + pc.off, g.B, g.K, g.N, pc.n0, pc.np);
+            } else {
+                for (int k = 0; k < g.K; k++) memcpy(c.va + pc.off + (size_t)k * pc.np, g.B + (size_t)k * g.N + pc.n0, pc.np);
+            }
 #ifndef RT_FAKE_NPU
             npu_cache_clean(c.va + pc.off, bytes);
 #endif
+            // Pin bang qparams (16 B/cot) vao CMA 1 lan duy nhat neu dung HW requant (Tier 1 #7)
+            if (use_hw_requant && !g.int32 && g.qparams) {
+                size_t qb = (size_t)pc.np * 16; size_t qal = up4k(qb);
+                int qci = -1; for (size_t i = 0; i < chunks.size(); i++) if (chunks[i].size - chunks[i].used >= qal) { qci = (int)i; break; }
+                if (qci < 0) { Chunk qc{}; size_t len = std::max(chunk_bytes, qal); if (cma_alloc(qc, len) == 0) { chunks.push_back(qc); qci = (int)chunks.size() - 1; } }
+                if (qci >= 0) {
+                    Chunk &qc = chunks[qci]; pc.q_chunk = qci; pc.q_off = qc.used; qc.used += qal;
+                    memcpy(qc.va + pc.q_off, g.qparams + (size_t)pc.n0 * 4, qb);
+#ifndef RT_FAKE_NPU
+                    npu_cache_clean(qc.va + pc.q_off, qb);
+#endif
+                }
+            }
             total += bytes; int pct = (int)(100.0 * total / need); if (pct / 10 != lastpct / 10) { fprintf(stderr, "[npu] nap trong so %d%% (%.0f MB, %zu chunk)\n", pct, total / 1048576.0, chunks.size()); lastpct = pct; }
         }
         fprintf(stderr, "[npu] da nap %.0f MB trong so vao %zu chunk CMA trong %.1f s\n", total / 1048576.0, chunks.size(), now_s() - t0);
+        // Level 3A (W6): giai phong page-cache mmap cua trong so LLM da pin trong CMA (chi bo cac trang 4KB tron ben trong de khong dung metadata)
+        if (!getenv("RT_NO_MADVISE_DROP")) {
+            size_t dropped = 0; const size_t PG = 4096;
+            for (const auto &g : P.g) {
+                if (!g.B) continue;
+                uintptr_t a = ((uintptr_t)g.B + PG - 1) & ~(uintptr_t)(PG - 1);
+                uintptr_t e = ((uintptr_t)g.B + (size_t)g.K * (size_t)g.N) & ~(uintptr_t)(PG - 1);
+                if (e > a) { madvise((void *)a, e - a, MADV_DONTNEED); dropped += (e - a); }
+            }
+            if (dropped) fprintf(stderr, "[npu] madvise(MADV_DONTNEED): tra %.1f MB page-cache LLM cho Encoder\n", dropped / 1048576.0);
+        }
         if (dyn_bytes) {
             if (cma_alloc(dyn[0], dyn_bytes) < 0) exit(2);
             dyn_dual = (cma_alloc(dyn[1], dyn_bytes) == 0);
             fprintf(stderr, "[npu] chunk nap dong cho encoder: %s x %.1f MB\n", dyn_dual ? "2 (ping-pong)" : "1", dyn_bytes / 1048576.0);
         }
     }
-    int run(uint64_t pa_a, uint64_t pa_b, uint64_t lda, uint64_t ldb, int M, int K, int N, uint8_t *c32_va, size_t c32_bytes, uint64_t pa_c32, uint64_t ldc32, uint64_t ldc,
-            const Gemm *overlap_g = nullptr, int overlap_slot = -1) {
+    int run(uint64_t pa_a, uint64_t pa_b, uint64_t lda, uint64_t ldb, int M, int K, int N,
+            uint8_t *out_va, size_t out_bytes, uint64_t pa_c8, uint64_t pa_c32, uint64_t pa_p,
+            uint64_t ldc32, uint64_t ldc, uint32_t out_mode, uint32_t flags_reg,
+            const Gemm *overlap_g = nullptr, int overlap_slot = -1,
+            uint32_t *sat_status_out = nullptr, uint32_t *sat_masks_out = nullptr,
+            uint64_t pa_b1 = 0, uint64_t pa_b2 = 0, uint64_t pa_b3 = 0,
+            bool count_stats = true) {
 #ifdef RT_FAKE_NPU
-        (void)ldc; (void)K;
+        (void)ldc; (void)K; (void)pa_c8; (void)pa_p; (void)out_mode; (void)flags_reg; (void)sat_status_out; (void)sat_masks_out;
+        (void)pa_b1; (void)pa_b2; (void)pa_b3; (void)count_stats;
         if (overlap_g && overlap_slot >= 0 && dyn_owner[overlap_slot] != overlap_g) {
             double td = now_s(); memcpy(dyn[overlap_slot].va, overlap_g->B, (size_t)overlap_g->K * overlap_g->N);
             dyn_owner[overlap_slot] = overlap_g; ST.t_dyn += now_s() - td;
@@ -429,15 +610,29 @@ struct NpuBackend : Backend {
         const int8_t *A = (const int8_t *)(uintptr_t)pa_a, *B = (const int8_t *)(uintptr_t)pa_b; int32_t *C = (int32_t *)(uintptr_t)pa_c32;
         for (int m = 0; m < M; m++) { int32_t *c = (int32_t *)((uint8_t *)C + (size_t)m * ldc32); for (int n = 0; n < N; n++) c[n] = 0;
             for (int k = 0; k < K; k++) { int a = A[(size_t)m * lda + k]; const int8_t *b = B + (size_t)k * ldb; for (int n = 0; n < N; n++) c[n] += a * b[n]; } }
-        (void)c32_va; (void)c32_bytes; ST.pl_hw += 0; return 0;
+        (void)out_va; (void)out_bytes; ST.pl_hw += 0; return 0;
 #else
-        regs[NPU_REG_M] = M; regs[NPU_REG_N] = N; regs[NPU_REG_K] = K; regs[NPU_REG_KDIM] = 128;
-        regs[NPU_REG_BASE_A] = (uint32_t)pa_a; regs[NPU_REG_BASE_B] = (uint32_t)pa_b; regs[NPU_REG_BASE_C] = (uint32_t)(scr.pa + off_c8);
-        regs[NPU_REG_BASE_C32] = (uint32_t)pa_c32; regs[NPU_REG_BASE_P] = (uint32_t)(scr.pa + off_p);
+        uint32_t kdim = (K <= 64) ? 64u : 128u;
+        // Dam bao PL ranh truoc khi nap thanh ghi cau hinh (v3.1 HW bo qua ghi cfg khi busy=1)
+        {
+            double tw = now_s();
+            while (regs[NPU_REG_CTRL] & NPU_ST_BUSY) {
+                if (now_s() - tw > 0.005) {
+                    fprintf(stderr, "[npu] BUSY: PL dang ban truoc khi ghi cfg (st=0x%x)\n", regs[NPU_REG_CTRL]);
+                    return -3;
+                }
+                Pool::relax();
+            }
+        }
+        regs[NPU_REG_M] = M; regs[NPU_REG_N] = N; regs[NPU_REG_K] = K; regs[NPU_REG_KDIM] = kdim;
+        if (tier1_hw) regs[NPU_REG_FLAGS] = flags_reg;
+        regs[NPU_REG_BASE_A] = (uint32_t)pa_a; regs[NPU_REG_BASE_B] = (uint32_t)pa_b; regs[NPU_REG_BASE_C] = (uint32_t)pa_c8;
+        if (tier2_hw) { regs[NPU_REG_BASE_B1] = (uint32_t)pa_b1; regs[NPU_REG_BASE_B2] = (uint32_t)pa_b2; regs[NPU_REG_BASE_B3] = (uint32_t)pa_b3; }
+        regs[NPU_REG_BASE_C32] = (uint32_t)pa_c32; regs[NPU_REG_BASE_P] = (uint32_t)pa_p;
         regs[NPU_REG_LDA] = (uint32_t)lda; regs[NPU_REG_LDB] = (uint32_t)ldb; regs[NPU_REG_LDC] = (uint32_t)ldc; regs[NPU_REG_LDC32] = (uint32_t)ldc32;
-        regs[NPU_REG_OUT_MODE] = NPU_OUT_INT32;
-        npu_cache_flush_inv(c32_va, c32_bytes);
-        __sync_synchronize();
+        regs[NPU_REG_OUT_MODE] = out_mode;
+        npu_cache_flush_inv(out_va, out_bytes);
+        npu_dsb_sy();
         double t0 = now_s(); regs[NPU_REG_CTRL] = NPU_CTRL_START;
         // Chong lap (overlap): trong luc PL dang tinh GEMM hien tai, CPU nap san trong so GEMM encoder ke tiep vao slot ping-pong kia
         // Luu y: 0x2C (NPU_REG_CTRL) la thanh ghi clear-on-read doi voi done_sticky -> luu ket qua doc vao `st` de khong mat bit DONE.
@@ -460,30 +655,47 @@ struct NpuBackend : Backend {
             if (poll_us > 0) usleep((useconds_t)poll_us);
             else Pool::relax();
         }
-        __sync_synchronize();
+        npu_dsb_sy();
         double dt_run = now_s() - t0;
-        if (ov_overflow) {
-            double dyn_add = std::min(dt_run, t_ov_dur);
-            ST.t_dyn += dyn_add;
-            ST.pl_hw += (dt_run - dyn_add);
-        } else {
-            ST.pl_hw += dt_run;
+        if (tier1_hw) {
+            uint32_t cb = regs[NPU_REG_PERF_BUSY];
+            if (count_stats) {
+                ST.cyc_busy      += cb;
+                ST.cyc_fetch_b   += regs[NPU_REG_PERF_FETCH_B];
+                ST.cyc_wait_gbuf += regs[NPU_REG_PERF_WAIT_GBUF];
+                ST.cyc_drain     += regs[NPU_REG_PERF_DRAIN];
+                ST.cyc_core_run  += regs[NPU_REG_PERF_CORE_RUN];
+                if (ov_overflow) {
+                    double hw_s = std::min(dt_run, (double)cb / (pl_clk_mhz * 1e6));
+                    ST.pl_hw += hw_s;
+                    ST.t_dyn += std::max(0.0, dt_run - hw_s);
+                } else {
+                    ST.pl_hw += dt_run;
+                }
+            }
+            if (sat_status_out) {
+                uint32_t ss = regs[NPU_REG_SAT_STATUS];
+                *sat_status_out = ss;
+                if ((ss & NPU_SAT_ANY) && sat_masks_out) {
+                    int nw = (std::min(M, 256) + 31) / 32;
+                    for (int w = 0; w < nw; w++) sat_masks_out[w] = regs[NPU_REG_SAT_MASK0 + w];
+                }
+            }
+        } else if (count_stats) {
+            if (ov_overflow) {
+                double dyn_add = std::min(dt_run, t_ov_dur);
+                ST.t_dyn += dyn_add;
+                ST.pl_hw += (dt_run - dyn_add);
+            } else {
+                ST.pl_hw += dt_run;
+            }
         }
-        npu_cache_flush_inv(c32_va, c32_bytes);
+        npu_cache_flush_inv(out_va, out_bytes);
         if (st & NPU_ST_ERR) { fprintf(stderr, "[npu] ERR (cau hinh khong hop le)\n"); return -1; }
         return 0;
 #endif
     }
-    void gemm32(Gemm &g, const int8_t *A, int M, int32_t *C) override {
-        const int K = g.K; const size_t lda = K;                 // K chia het 16
-        // Tinh so hang toi da vua buffer C32/C8 cho piece rong nhat cua GEMM nay
-        int eff_max_m = max_m;
-        for (const auto &pc : g.pieces) {
-            int m_c32 = (int)(c32_cap / (4 * up16(pc.np)));
-            int m_c8  = (int)(c8_cap  / up16(pc.np));
-            eff_max_m = std::min(eff_max_m, std::max(1, std::min(m_c32, m_c8)));
-        }
-        // Xac dinh slot dyn cho encoder GEMM (neu la dynamic weight)
+    int prep_dyn_slot(Gemm &g, const Gemm *&ov_g, int &ov_slot) {
         int use_slot = 0;
         if (!g.pieces.empty() && g.pieces[0].chunk < 0) {
             if (dyn_owner[0] == &g) use_slot = 0;
@@ -501,8 +713,24 @@ struct NpuBackend : Backend {
             }
             dyn_cur = use_slot;
         }
-        const Gemm *ov_g = (dyn_dual && next_dyn_hint && next_dyn_hint != &g) ? next_dyn_hint : nullptr;
-        int ov_slot = ov_g ? (1 - use_slot) : -1;
+        ov_g = (dyn_dual && next_dyn_hint && next_dyn_hint != &g) ? next_dyn_hint : nullptr;
+        ov_slot = ov_g ? (1 - use_slot) : -1;
+        return use_slot;
+    }
+    int calc_eff_max_m(const Gemm &g) const {
+        int eff_max_m = max_m;
+        for (const auto &pc : g.pieces) {
+            int m_c32 = (int)(c32_cap / (4 * up16(pc.np)));
+            int m_c8  = (int)(c8_cap  / up16(pc.np));
+            eff_max_m = std::min(eff_max_m, std::max(1, std::min(m_c32, m_c8)));
+        }
+        return eff_max_m;
+    }
+    void gemm32(Gemm &g, const int8_t *A, int M, int32_t *C) override {
+        const int K = g.K; const size_t lda = K;                 // K chia het 16
+        int eff_max_m = calc_eff_max_m(g);
+        const Gemm *ov_g = nullptr; int ov_slot = -1;
+        int use_slot = prep_dyn_slot(g, ov_g, ov_slot);
         for (int m0 = 0; m0 < M; m0 += eff_max_m) {
             int mm = std::min(eff_max_m, M - m0);
             uint8_t *sa = scr.va + off_a; for (int m = 0; m < mm; m++) memcpy(sa + (size_t)m * lda, A + (size_t)(m0 + m) * K, K);
@@ -513,12 +741,104 @@ struct NpuBackend : Backend {
                 Chunk &c = pc.chunk >= 0 ? chunks[pc.chunk] : dyn[use_slot]; uint64_t ldc32 = 4ull * pc.np, ldc = pc.np;
                 uint8_t *cv = scr.va + off_c32;
                 const Gemm *do_ov = (pc.chunk < 0 && m0 == 0 && ov_g && dyn_owner[ov_slot] != ov_g) ? ov_g : nullptr;
-                if (run(scr.pa + off_a, c.pa + pc.off, lda, pc.np, mm, K, pc.np, cv, (size_t)mm * ldc32, scr.pa + off_c32, ldc32, ldc, do_ov, ov_slot) < 0)
+                uint32_t flg = pc.striped4 ? ((mm == 1) ? NPU_FLAG_GEMV_MODE : NPU_FLAG_B_STRIPED)
+                                           : (pc.packed ? NPU_FLAG_B_PACKED : 0u);
+                uint64_t pb0 = pc.striped4 ? (c.pa + pc.off_b[0]) : (c.pa + pc.off);
+                uint64_t pb1 = pc.striped4 ? (c.pa + pc.off_b[1]) : 0;
+                uint64_t pb2 = pc.striped4 ? (c.pa + pc.off_b[2]) : 0;
+                uint64_t pb3 = pc.striped4 ? (c.pa + pc.off_b[3]) : 0;
+                if (run(scr.pa + off_a, pb0, lda, pc.np, mm, K, pc.np,
+                        cv, (size_t)mm * ldc32, scr.pa + off_c8, scr.pa + off_c32, scr.pa + off_p,
+                        ldc32, ldc, NPU_OUT_INT32, flg, do_ov, ov_slot, nullptr, nullptr, pb1, pb2, pb3) < 0)
                     die("npu_run that bai (%s)", g.name.c_str());
                 ST.passes++;
                 for (int m = 0; m < mm; m++) memcpy(C + (size_t)(m0 + m) * g.N + pc.n0, cv + (size_t)m * ldc32, sizeof(int32_t) * pc.np);
             }
         }
+    }
+    bool gemm8_sat(Gemm &g, const int8_t *A, int M, int8_t *C8, uint8_t *row_sat, bool *any_sat_out) override {
+        if (!use_hw_requant || g.int32 || !g.qparams) return false;
+        const int K = g.K; const size_t lda = K;
+        int eff_max_m = std::min(256, calc_eff_max_m(g));
+        const Gemm *ov_g = nullptr; int ov_slot = -1;
+        int use_slot = prep_dyn_slot(g, ov_g, ov_slot);
+        memset(row_sat, 0, (size_t)M);
+        bool any_sat = false;
+        for (int m0 = 0; m0 < M; m0 += eff_max_m) {
+            int mm = std::min(eff_max_m, M - m0);
+            uint8_t *sa = scr.va + off_a; for (int m = 0; m < mm; m++) memcpy(sa + (size_t)m * lda, A + (size_t)(m0 + m) * K, K);
+#ifndef RT_FAKE_NPU
+            npu_cache_clean(sa, (size_t)mm * lda);
+#endif
+            for (auto &pc : g.pieces) {
+                Chunk &c = pc.chunk >= 0 ? chunks[pc.chunk] : dyn[use_slot]; uint64_t ldc32 = 4ull * pc.np, ldc = pc.np;
+                uint64_t pa_p = scr.pa + off_p;
+                if (pc.q_chunk >= 0) {
+                    pa_p = chunks[pc.q_chunk].pa + pc.q_off;
+                } else {
+                    size_t qb = (size_t)pc.np * 16;
+                    memcpy(scr.va + off_p, g.qparams + (size_t)pc.n0 * 4, qb);
+#ifndef RT_FAKE_NPU
+                    npu_cache_clean(scr.va + off_p, qb);
+#endif
+                }
+                uint8_t *cv8 = scr.va + off_c8;
+                const Gemm *do_ov = (pc.chunk < 0 && m0 == 0 && ov_g && dyn_owner[ov_slot] != ov_g) ? ov_g : nullptr;
+                uint32_t flg = (pc.striped4 ? ((mm == 1) ? NPU_FLAG_GEMV_MODE : NPU_FLAG_B_STRIPED)
+                                            : (pc.packed ? NPU_FLAG_B_PACKED : 0u)) | NPU_FLAG_SAT_SYM;
+                uint64_t pb0 = pc.striped4 ? (c.pa + pc.off_b[0]) : (c.pa + pc.off);
+                uint64_t pb1 = pc.striped4 ? (c.pa + pc.off_b[1]) : 0;
+                uint64_t pb2 = pc.striped4 ? (c.pa + pc.off_b[2]) : 0;
+                uint64_t pb3 = pc.striped4 ? (c.pa + pc.off_b[3]) : 0;
+                uint32_t ss = 0, masks[8] = {0};
+                if (run(scr.pa + off_a, pb0, lda, pc.np, mm, K, pc.np,
+                        cv8, (size_t)mm * ldc, scr.pa + off_c8, scr.pa + off_c32, pa_p,
+                        ldc32, ldc, NPU_OUT_INT8, flg, do_ov, ov_slot, &ss, masks, pb1, pb2, pb3) < 0)
+                    die("npu_run INT8 that bai (%s)", g.name.c_str());
+                ST.passes++;
+                for (int m = 0; m < mm; m++) memcpy(C8 + (size_t)(m0 + m) * g.N + pc.n0, cv8 + (size_t)m * ldc, (size_t)pc.np);
+                if (ss & NPU_SAT_ANY) {
+                    any_sat = true;
+                    for (int m = 0; m < mm; m++) if ((masks[m >> 5] >> (m & 31)) & 1u) row_sat[m0 + m] = 1;
+                }
+            }
+        }
+        if (any_sat_out) *any_sat_out = any_sat;
+        return true;
+    }
+    // Level 3B (FQ-BERT / LL-ViT): GEMM INT8->INT32 thô trực tiếp cho Encoder Attention (Q*K^T, P*V) trên lõi 16x16 @ 250 MHz
+    // Mượn slot dyn[dyn_cur] đã xong (KHÔNG đụng dyn[1-dyn_cur] đang preload out_proj!), không làm lệch thống kê linear GEMM.
+    bool gemm32_raw(const int8_t *A, const int8_t *B, int M, int K, int N, int32_t *C, bool b_packed) override {
+        if (M <= 0 || K <= 0 || N <= 0 || (K & 15) || (N & 15)) return false;
+        const size_t b_bytes = (size_t)K * (size_t)N;
+        if (b_bytes > dyn_bytes || K > max_k || (size_t)N * 4 > c32_cap) return false;
+        const int use_slot = dyn_cur;
+        dyn_owner[use_slot] = nullptr;
+        memcpy(dyn[use_slot].va, B, b_bytes);
+#ifndef RT_FAKE_NPU
+        npu_cache_clean(dyn[use_slot].va, b_bytes);
+#endif
+        const int m_c32 = (int)(c32_cap / (4 * (size_t)N));
+        const int eff_max_m = std::min(max_m, std::max(1, m_c32));
+        const uint32_t flg = (b_packed && use_packed_b) ? NPU_FLAG_B_PACKED : 0u;
+        const uint64_t ldc32 = 4ull * (uint64_t)N, ldc = (uint64_t)N;
+        for (int m0 = 0; m0 < M; m0 += eff_max_m) {
+            const int mm = std::min(eff_max_m, M - m0);
+            uint8_t *sa = scr.va + off_a;
+            memcpy(sa, A + (size_t)m0 * K, (size_t)mm * K);
+#ifndef RT_FAKE_NPU
+            npu_cache_clean(sa, (size_t)mm * K);
+#endif
+            uint8_t *cv = scr.va + off_c32;
+            if (run(scr.pa + off_a, dyn[use_slot].pa, (uint64_t)K, (uint64_t)N, mm, K, N,
+                    cv, (size_t)mm * ldc32, scr.pa + off_c8, scr.pa + off_c32, scr.pa + off_p,
+                    ldc32, ldc, NPU_OUT_INT32, flg, nullptr, -1, nullptr, nullptr, 0, 0, 0,
+                    /*count_stats=*/false) < 0) {
+                fprintf(stderr, "npu_run gemm32_raw that bai (M=%d,K=%d,N=%d)\n", mm, K, N); exit(2);
+            }
+            memcpy(C + (size_t)m0 * N, cv, (size_t)mm * ldc32);
+        }
+        return true;
     }
 };
 #endif
@@ -759,8 +1079,20 @@ static bool requant_range(const Gemm &g, const int32_t *ac, float *yr, int n0, i
 struct Runner {
     Pkg &P; Backend &be; int digits = 3;
     Runner(Pkg &p, Backend &b) : P(p), be(b) {}
-    std::vector<int8_t> A; std::vector<int32_t> C; std::vector<float> tmp;
-    std::vector<uint8_t> local_flags; std::vector<char> infl, satrow; std::vector<int> nrm, dig, drows; std::vector<double> sc_dig;
+    std::vector<int8_t> A, C8; std::vector<int32_t> C; std::vector<float> tmp;
+    std::vector<uint8_t> local_flags, row_sat_hw; std::vector<char> infl, satrow; std::vector<int> nrm, dig, drows; std::vector<double> sc_dig;
+
+    static inline void dequant_i8_range(const int8_t *c8, const float *sout, float *yr, int n0, int n1) {
+        int n = n0;
+#if HAVE_NEON
+        for (; n + 8 <= n1; n += 8) {
+            int16x8_t v16 = vmovl_s8(vld1_s8(c8 + n));
+            vst1q_f32(yr + n,     vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v16))),  vld1q_f32(sout + n)));
+            vst1q_f32(yr + n + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(v16))), vld1q_f32(sout + n + 4)));
+        }
+#endif
+        for (; n < n1; n++) yr[n] = (float)c8[n] * sout[n];
+    }
 
     // x [M][K] float -> y [M][N] float ; flags [n_members][M] (uint8) neu != nullptr
     void gemm(Gemm &g, const float *x, int M, float *y, std::vector<uint8_t> *flags) {
@@ -769,10 +1101,16 @@ struct Runner {
         flags->assign((size_t)nm * M, 0);
         infl.assign(M, 0); nrm.clear(); dig.clear();
         double t_pre = now_s();
-        for (int m = 0; m < M; m++) {
-            if (g.rowfb) infl[m] = maxabs_f32(x + (size_t)m * K, K) > g.thr_in;
-            (infl[m] ? dig : nrm).push_back(m);
+        if (g.rowfb) {
+            if (POOL.n > 1 && M >= 32) {
+                POOL.split(M, 8, [&](int m0, int m1, int) {
+                    for (int m = m0; m < m1; m++) infl[m] = maxabs_f32(x + (size_t)m * K, K) > g.thr_in;
+                });
+            } else {
+                for (int m = 0; m < M; m++) infl[m] = maxabs_f32(x + (size_t)m * K, K) > g.thr_in;
+            }
         }
+        for (int m = 0; m < M; m++) (infl[m] ? dig : nrm).push_back(m);
         satrow.assign(M, 0);
         double t0;
         const int nn = (int)nrm.size(), nd_in = (int)dig.size(), D = digits;
@@ -824,58 +1162,107 @@ struct Runner {
         // Single-Pass (Tender/OliVe): gop cac hang thuong (nrm) + cac hang ngoai lai dau vao (dig * D) vao CUNG 1 luot PL -> chi doc B 1 lan!
         const int M_tot = nn + nd_in * D;
         if (M_tot > 0) {
-            A.resize((size_t)M_tot * K); C.resize((size_t)M_tot * N);
+            A.resize((size_t)M_tot * K);
             if (nn > 0) {
                 auto qrows = [&](int i0, int i1, int) { for (int i = i0; i < i1; i++) quant_row_s8(x + (size_t)nrm[i] * K, A.data() + (size_t)i * K, K, g.sin_f); };
                 if (POOL.n > 1 && nn >= 4 * POOL.n) POOL.split(nn, 1, qrows); else qrows(0, nn, 0);
             }
             ST.ps_pre += now_s() - t_pre;
-            if (nd_in > 0) {
-                double td = now_s();
-                sc_dig.resize((size_t)nd_in * D);
-                prep_dig_rows(dig, A.data() + (size_t)nn * K, sc_dig.data());
-                ST.ps_dig += now_s() - td;
-            }
-            t0 = now_s();
-            be.gemm32(g, A.data(), M_tot, C.data());
-            ST.pl_wall += now_s() - t0;
-            if (nn > 0) {
+
+            // Tier 1 (#7) + Level 3B-2: PL xuat thang INT8 cho nn hang thuong (ke ca khi co nd_in hang ngoai lai dau vao neu nn >= 32!)
+            bool hw_i8_done = false;
+            static const bool no_split_hw_rq = getenv("RT_NO_SPLIT_HW_RQ") != nullptr;
+            if ((nd_in == 0 || (nn >= 32 && !no_split_hw_rq)) && !g.int32 && g.qparams && be.has_hw_requant()) {
+                C8.resize((size_t)nn * N); row_sat_hw.resize((size_t)nn);
+                bool any_sat = false;
                 t0 = now_s();
-                auto post = [&](int i, int n0, int n1, bool *sat) {                       // 1 hang, cot [n0,n1)
-                    const int m = nrm[i]; const int32_t *ac = C.data() + (size_t)i * N; float *yr = y + (size_t)m * N;
-                    if (g.int32) {
-                        int n = n0;
-#if defined(__aarch64__) && HAVE_NEON
-                        for (; n + 4 <= n1; n += 4) {
-                            int32x4_t vi = vld1q_s32(ac + n);
-                            float64x2_t d0 = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(vi))), vld1q_f64(g.sinsw.data() + n));
-                            float64x2_t d1 = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_high_s32(vi))), vld1q_f64(g.sinsw.data() + n + 2));
-                            vst1q_f32(yr + n, vcombine_f32(vcvt_f32_f64(d0), vcvt_f32_f64(d1)));
+                bool ok = be.gemm8_sat(g, A.data(), nn, C8.data(), row_sat_hw.data(), &any_sat);
+                ST.pl_wall += now_s() - t0;
+                if (ok && (!any_sat || !g.rowfb || nm <= 1)) {
+                    t0 = now_s();
+                    auto dq = [&](int i0, int i1, int) {
+                        for (int i = i0; i < i1; i++) {
+                            const int m = nrm[i];
+                            dequant_i8_range(C8.data() + (size_t)i * N, g.sout, y + (size_t)m * N, 0, N);
+                            if (g.rowfb && row_sat_hw[i]) { (*flags)[m] = 1; satrow[m] = 1; }
                         }
-#endif
-                        for (; n < n1; n++) yr[n] = (float)((double)ac[n] * g.sinsw[n]);
-                        return;
+                    };
+                    if (POOL.n > 1 && nn >= 2 * POOL.n) POOL.split(nn, 1, dq);
+                    else if (POOL.n > 1 && N >= 4096) {
+                        for (int i = 0; i < nn; i++) {
+                            const int m = nrm[i];
+                            POOL.split(N, 64, [&](int n0, int n1, int) { dequant_i8_range(C8.data() + (size_t)i * N, g.sout, y + (size_t)m * N, n0, n1); });
+                            if (g.rowfb && row_sat_hw[i]) { (*flags)[m] = 1; satrow[m] = 1; }
+                        }
+                    } else dq(0, nn, 0);
+                    ST.ps_rq += now_s() - t0;
+                    if (nd_in > 0) {
+                        double td = now_s();
+                        sc_dig.resize((size_t)nd_in * D);
+                        prep_dig_rows(dig, A.data() + (size_t)nn * K, sc_dig.data());
+                        ST.ps_dig += now_s() - td;
+                        C.resize((size_t)nd_in * D * N);
+                        t0 = now_s();
+                        be.gemm32(g, A.data() + (size_t)nn * K, nd_in * D, C.data());
+                        ST.pl_wall += now_s() - t0;
+                        td = now_s();
+                        recon_dig_rows(dig, C.data(), sc_dig.data(), true);
+                        ST.ps_dig += now_s() - td;
                     }
-                    if (!g.rowfb) { requant_range(g, ac, yr, n0, n1); return; }
-                    for (int mi = 0; mi < nm; mi++) { int c0 = std::max(n0, g.mem[mi].c0), c1 = std::min(n1, g.mem[mi].c1); if (c0 < c1 && requant_range(g, ac, yr, c0, c1)) sat[mi] = true; }
-                };
-                auto apply = [&](int i, const bool *sat) { const int m = nrm[i]; for (int mi = 0; mi < nm; mi++) if (sat[mi]) { (*flags)[(size_t)mi * M + m] = 1; satrow[m] = 1; } };
-                if (!g.int32 && g.rowfb && !g.tiled) {                                    // thanh vien khong lat kin cot (hiem): requant ca hang roi kiem tra bao hoa
-                    for (int i = 0; i < nn; i++) { const int m = nrm[i]; const int32_t *ac = C.data() + (size_t)i * N; requant_range(g, ac, y + (size_t)m * N, 0, N);
-                        for (int mi = 0; mi < nm; mi++) { bool sat = false; for (int n = g.mem[mi].c0; n < g.mem[mi].c1 && !sat; n++) { int64_t t = (int64_t)ac[n] + g.bi[n]; sat = (t < 0 ? -t : t) > (int64_t)g.tmax[n]; }
-                            if (sat) { (*flags)[(size_t)mi * M + m] = 1; satrow[m] = 1; } } }
-                } else if (POOL.n > 1 && nn >= 2 * POOL.n) {                              // nhieu hang (prefill): chia theo hang
-                    POOL.split(nn, 1, [&](int i0, int i1, int) { for (int i = i0; i < i1; i++) { bool sat[8] = {}; post(i, 0, N, sat); apply(i, sat); } });
-                } else if (POOL.n > 1 && N >= 4096) {                                      // it hang, N lon (decode): chia theo cot
-                    for (int i = 0; i < nn; i++) { bool satT[8][8] = {}; POOL.split(N, 64, [&](int n0, int n1, int tid) { post(i, n0, n1, satT[tid]); });
-                        bool sat[8] = {}; for (int tt = 0; tt < POOL.n; tt++) for (int mi = 0; mi < nm; mi++) sat[mi] = sat[mi] || satT[tt][mi]; apply(i, sat); }
-                } else { for (int i = 0; i < nn; i++) { bool sat[8] = {}; post(i, 0, N, sat); apply(i, sat); } }
-                (g.int32 ? ST.ps_i32 : ST.ps_rq) += now_s() - t0;
+                    hw_i8_done = true;
+                }
+                // Neu nm > 1 va co bao hoa (hiem <0.05%) -> chay lai duong INT32 ben duoi de giu 100% Bit-Exact tung member!
             }
-            if (nd_in > 0) {
-                double td = now_s();
-                recon_dig_rows(dig, C.data() + (size_t)nn * N, sc_dig.data(), true);
-                ST.ps_dig += now_s() - td;
+
+            if (!hw_i8_done) {
+                C.resize((size_t)M_tot * N);
+                if (nd_in > 0) {
+                    double td = now_s();
+                    sc_dig.resize((size_t)nd_in * D);
+                    prep_dig_rows(dig, A.data() + (size_t)nn * K, sc_dig.data());
+                    ST.ps_dig += now_s() - td;
+                }
+                t0 = now_s();
+                be.gemm32(g, A.data(), M_tot, C.data());
+                ST.pl_wall += now_s() - t0;
+                if (nn > 0) {
+                    t0 = now_s();
+                    auto post = [&](int i, int n0, int n1, bool *sat) {                       // 1 hang, cot [n0,n1)
+                        const int m = nrm[i]; const int32_t *ac = C.data() + (size_t)i * N; float *yr = y + (size_t)m * N;
+                        if (g.int32) {
+                            int n = n0;
+#if defined(__aarch64__) && HAVE_NEON
+                            for (; n + 4 <= n1; n += 4) {
+                                int32x4_t vi = vld1q_s32(ac + n);
+                                float64x2_t d0 = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(vi))), vld1q_f64(g.sinsw.data() + n));
+                                float64x2_t d1 = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_high_s32(vi))), vld1q_f64(g.sinsw.data() + n + 2));
+                                vst1q_f32(yr + n, vcombine_f32(vcvt_f32_f64(d0), vcvt_f32_f64(d1)));
+                            }
+#endif
+                            for (; n < n1; n++) yr[n] = (float)((double)ac[n] * g.sinsw[n]);
+                            return;
+                        }
+                        if (!g.rowfb) { requant_range(g, ac, yr, n0, n1); return; }
+                        for (int mi = 0; mi < nm; mi++) { int c0 = std::max(n0, g.mem[mi].c0), c1 = std::min(n1, g.mem[mi].c1); if (c0 < c1 && requant_range(g, ac, yr, c0, c1)) sat[mi] = true; }
+                    };
+                    auto apply = [&](int i, const bool *sat) { const int m = nrm[i]; for (int mi = 0; mi < nm; mi++) if (sat[mi]) { (*flags)[(size_t)mi * M + m] = 1; satrow[m] = 1; } };
+                    if (!g.int32 && g.rowfb && !g.tiled) {                                    // thanh vien khong lat kin cot (hiem): requant ca hang roi kiem tra bao hoa
+                        for (int i = 0; i < nn; i++) { const int m = nrm[i]; const int32_t *ac = C.data() + (size_t)i * N; requant_range(g, ac, y + (size_t)m * N, 0, N);
+                            for (int mi = 0; mi < nm; mi++) { bool sat = false; for (int n = g.mem[mi].c0; n < g.mem[mi].c1 && !sat; n++) { int64_t t = (int64_t)ac[n] + g.bi[n]; sat = (t < 0 ? -t : t) > (int64_t)g.tmax[n]; }
+                                if (sat) { (*flags)[(size_t)mi * M + m] = 1; satrow[m] = 1; } } }
+                    } else if (POOL.n > 1 && nn >= 2 * POOL.n) {                              // nhieu hang (prefill): chia theo hang
+                        POOL.split(nn, 1, [&](int i0, int i1, int) { for (int i = i0; i < i1; i++) { bool sat[8] = {}; post(i, 0, N, sat); apply(i, sat); } });
+                    } else if (POOL.n > 1 && N >= 4096) {                                      // it hang, N lon (decode): chia theo cot
+                        for (int i = 0; i < nn; i++) { bool satT[8][8] = {}; POOL.split(N, 64, [&](int n0, int n1, int tid) { post(i, n0, n1, satT[tid]); });
+                            bool sat[8] = {}; for (int tt = 0; tt < POOL.n; tt++) for (int mi = 0; mi < nm; mi++) sat[mi] = sat[mi] || satT[tt][mi]; apply(i, sat); }
+                    } else { for (int i = 0; i < nn; i++) { bool sat[8] = {}; post(i, 0, N, sat); apply(i, sat); } }
+                    (g.int32 ? ST.ps_i32 : ST.ps_rq) += now_s() - t0;
+                }
+                if (nd_in > 0) {
+                    double td = now_s();
+                    recon_dig_rows(dig, C.data() + (size_t)nn * N, sc_dig.data(), true);
+                    ST.ps_dig += now_s() - td;
+                }
             }
         }
         // luot B (hiem): chi cac hang bao hoa dau ra (satrow) moi can chay them 1 luot chu so
@@ -1199,6 +1586,237 @@ static void gelu_range(float *a, int i0, int i1) {
 static void gelu_arr(float *a, size_t n) {          // F.gelu(approximate='none'): (x*0.5)*(1+erf(x*0.70710678))
     POOL.split((int)n, 4096, [&](int i0, int i1, int) { gelu_range(a, i0, i1); });
 }
+// Level 3A (W2 quick win): luong tu hoa K/V INT8 theo hang bang ARMv8 NEON (FDIV + FRINTN = 100% IEEE-754 bit-exact voi nearbyintf)
+static inline bool quant_kv_row(const float *kr, const float *vr, const float *vscale, int D,
+                                float sk, float thr_k, bool col_init,
+                                int8_t *k8, int8_t *v8, float *kf, float *vf) {
+    bool col = col_init;
+    memcpy(kf, kr, sizeof(float) * (size_t)D);
+    memcpy(vf, vr, sizeof(float) * (size_t)D);
+    float mk = 0.f;
+    int c = 0;
+#if HAVE_NEON && defined(__aarch64__)
+    const float32x4_t vsk   = vdupq_n_f32(sk);
+    const float32x4_t v1275 = vdupq_n_f32(127.5f);
+    const float32x4_t v_hi  = vdupq_n_f32(127.0f), v_lo = vdupq_n_f32(-128.0f);
+    float32x4_t vmk = vdupq_n_f32(0.0f);
+    uint32x4_t vcol = vdupq_n_u32(0);
+    for (; c + 4 <= D; c += 4) {
+        float32x4_t fk = vld1q_f32(kr + c);
+        float32x4_t fv = vld1q_f32(vr + c);
+        float32x4_t vs = vld1q_f32(vscale + c);
+        vmk  = vmaxq_f32(vmk, vabsq_f32(fk));
+        vcol = vorrq_u32(vcol, vcgtq_f32(vabsq_f32(fv), vmulq_f32(v1275, vs)));
+        float32x4_t r1 = vmaxq_f32(v_lo, vminq_f32(v_hi, vrndnq_f32(vdivq_f32(fk, vsk))));
+        float32x4_t r2 = vmaxq_f32(v_lo, vminq_f32(v_hi, vrndnq_f32(vdivq_f32(fv, vs))));
+        int32x4_t i1 = vcvtq_s32_f32(r1), i2 = vcvtq_s32_f32(r2);
+        k8[c + 0] = (int8_t)vgetq_lane_s32(i1, 0); k8[c + 1] = (int8_t)vgetq_lane_s32(i1, 1);
+        k8[c + 2] = (int8_t)vgetq_lane_s32(i1, 2); k8[c + 3] = (int8_t)vgetq_lane_s32(i1, 3);
+        v8[c + 0] = (int8_t)vgetq_lane_s32(i2, 0); v8[c + 1] = (int8_t)vgetq_lane_s32(i2, 1);
+        v8[c + 2] = (int8_t)vgetq_lane_s32(i2, 2); v8[c + 3] = (int8_t)vgetq_lane_s32(i2, 3);
+    }
+    mk = vmaxvq_f32(vmk);
+    if (vmaxvq_u32(vcol)) col = true;
+#endif
+    for (; c < D; c++) {
+        mk = fmaxf(mk, fabsf(kr[c]));
+        const float vsc = vscale[c];
+        if (fabsf(vr[c]) > 127.5f * vsc) col = true;
+        float r1 = nearbyintf(kr[c] / sk);  k8[c] = (int8_t)(r1 > 127.f ? 127.f : (r1 < -128.f ? -128.f : r1));
+        float r2 = nearbyintf(vr[c] / vsc); v8[c] = (int8_t)(r2 > 127.f ? 127.f : (r2 < -128.f ? -128.f : r2));
+    }
+    if (mk > thr_k) col = true;
+    return col;
+}
+
+// Level 3B-1 (FQ-BERT / LL-ViT): Offload Encoder Attention (Q*K^T & P*V) len chinh loi 16x16 @ 250 MHz PL (100% Bit-Exact voi attn_head_fast!)
+struct PlAttnScratch {
+    std::vector<int8_t>  q8_all, q8_fast, b_kt, b_v, p8;
+    std::vector<int32_t> c_qk, c_pv;
+    std::vector<float>   spv, sum, ef, sc_tmp;
+    std::vector<uint8_t> is_slow;
+    std::vector<int>     fast_rows, slow_rows;
+};
+static inline float quant_q64_s8(const float *qv, float sq, int8_t *q8) {
+    float mx = 0.f; int c = 0;
+#if HAVE_NEON && defined(__aarch64__)
+    const float32x4_t vsq = vdupq_n_f32(sq), v_hi = vdupq_n_f32(127.0f), v_lo = vdupq_n_f32(-128.0f);
+    float32x4_t vmx = vdupq_n_f32(0.0f);
+    for (; c + 4 <= 64; c += 4) {
+        float32x4_t fq = vld1q_f32(qv + c);
+        vmx = vmaxq_f32(vmx, vabsq_f32(fq));
+        int32x4_t iq = vcvtq_s32_f32(vmaxq_f32(v_lo, vminq_f32(v_hi, vrndnq_f32(vdivq_f32(fq, vsq)))));
+        q8[c + 0] = (int8_t)vgetq_lane_s32(iq, 0); q8[c + 1] = (int8_t)vgetq_lane_s32(iq, 1);
+        q8[c + 2] = (int8_t)vgetq_lane_s32(iq, 2); q8[c + 3] = (int8_t)vgetq_lane_s32(iq, 3);
+    }
+    mx = vmaxvq_f32(vmx);
+#endif
+    for (; c < 64; c++) {
+        mx = fmaxf(mx, fabsf(qv[c]));
+        float r = nearbyintf(qv[c] / sq);
+        q8[c] = (int8_t)(r > 127.f ? 127.f : (r < -128.f ? -128.f : r));
+    }
+    return mx;
+}
+static bool attn_head_pl_batch(Backend &be, const float *qs_base, int q_stride, int head_off, int L2,
+                               const Attn &at, float scaling, const uint8_t *pf,
+                               const int8_t *K8_h, const int8_t *V8_h, const float *KF_h, const float *VF_h,
+                               const uint8_t *kcol_h, const std::vector<int> &fl_h, const float *vs_h,
+                               float *o_base, int o_stride, int pl_min_m, PlAttnScratch &S,
+                               long (*AT)[5], double *pl_time_out = nullptr, int *pl_calls_out = nullptr) {
+    const int nfl = (int)fl_h.size();
+    if (nfl > 64 || nfl >= L2 || L2 < pl_min_m) return false;
+    static const bool dbg_noq = getenv("RT_DBG_NOQROW") != nullptr;
+    const float thr_q = (float)(127.5 * at.sq);
+    S.q8_all.resize((size_t)L2 * 64);
+    S.is_slow.resize((size_t)L2);
+    auto q_fn = [&](int t0, int t1, int) {
+        for (int t = t0; t < t1; t++) {
+            float mxq = quant_q64_s8(qs_base + (size_t)t * q_stride + head_off, at.sq, &S.q8_all[(size_t)t * 64]);
+            S.is_slow[t] = (!dbg_noq && ((mxq > thr_q) || (pf[t] != 0))) ? 1 : 0;
+        }
+    };
+    if (POOL.n > 1 && L2 >= 32) POOL.split(L2, 8, q_fn); else q_fn(0, L2, 0);
+    S.fast_rows.clear(); S.slow_rows.clear();
+    for (int t = 0; t < L2; t++) (S.is_slow[t] ? S.slow_rows : S.fast_rows).push_back(t);
+    const int Mf = (int)S.fast_rows.size();
+    if (Mf < pl_min_m) return false;
+
+    const int L2p = (L2 + 15) & ~15;
+    S.q8_fast.resize((size_t)Mf * 64);
+    for (int i = 0; i < Mf; i++) memcpy(&S.q8_fast[(size_t)i * 64], &S.q8_all[(size_t)S.fast_rows[i] * 64], 64);
+
+    // 1) Chuyen vi truc tiep K8[L2][64] -> B_kt block-major (K=64, N=L2p) + PL Q*K^T
+    S.b_kt.resize((size_t)64 * L2p);
+    int8_t *dst_kt = S.b_kt.data();
+    for (int nb = 0; nb < (L2p + 255) / 256; nb++) {
+        const int cn0 = nb * 256, nv = std::min(256, L2p - cn0);
+        for (int rk = 0; rk < 64; rk++) {
+            for (int c = 0; c < nv; c++) {
+                int s = cn0 + c;
+                dst_kt[c] = (s < L2) ? K8_h[(size_t)s * 64 + rk] : 0;
+            }
+            dst_kt += nv;
+        }
+    }
+    S.c_qk.resize((size_t)Mf * L2p);
+    double tp0 = now_s();
+    if (!be.gemm32_raw(S.q8_fast.data(), S.b_kt.data(), Mf, 64, L2p, S.c_qk.data(), true)) return false;
+    if (pl_time_out) *pl_time_out += now_s() - tp0;
+    if (pl_calls_out) (*pl_calls_out)++;
+
+    // 2) Softmax NEON + cot FP + luong tu hoa P8 (4 luong, 100% Bit-Exact voi attn_head_fast)
+    S.p8.resize((size_t)Mf * L2p);
+    S.spv.resize((size_t)Mf);
+    S.sum.resize((size_t)Mf);
+    if (nfl) S.ef.resize((size_t)Mf * 64);
+    const int *fpos = fl_h.data();
+    const float fac = at.fac;
+    auto sm_fn = [&](int i0, int i1, int) {
+        std::vector<float> sc((size_t)L2 + 8);
+        for (int i = i0; i < i1; i++) {
+            const int t = S.fast_rows[i];
+            const int32_t *cr = &S.c_qk[(size_t)i * L2p];
+            int8_t *p8r = &S.p8[(size_t)i * L2p];
+            float mx = -1e30f; int s = 0;
+#if HAVE_NEON
+            float32x4_t vfac = vdupq_n_f32(fac), vmx = vdupq_n_f32(-1e30f);
+            for (; s + 4 <= L2; s += 4) {
+                float32x4_t v = vmulq_f32(vcvtq_f32_s32(vld1q_s32(cr + s)), vfac);
+                vst1q_f32(sc.data() + s, v); vmx = vmaxq_f32(vmx, v);
+            }
+            { float tt[4]; vst1q_f32(tt, vmx); mx = fmaxf(fmaxf(tt[0], tt[1]), fmaxf(tt[2], tt[3])); }
+#endif
+            for (; s < L2; s++) { float v = (float)cr[s] * fac; sc[s] = v; mx = v > mx ? v : mx; }
+            if (nfl) {
+                const float *qf = qs_base + (size_t)t * q_stride + head_off;
+                for (int k = 0; k < nfl; k++) { const float *kv = KF_h + (size_t)fpos[k] * 64; float acc = 0.f; for (int dd = 0; dd < 64; dd++) acc += qf[dd] * kv[dd]; sc[fpos[k]] = acc * scaling; }
+                mx = maxf_n(sc.data(), L2);
+            }
+            float sum = 0.f; s = 0;
+#if HAVE_NEON
+            {
+                float32x4_t vsum = vdupq_n_f32(0.f), vmxx = vdupq_n_f32(mx), v127 = vdupq_n_f32(127.0f);
+                for (; s + 8 <= L2; s += 8) {
+                    float32x4_t e0 = exp4(vsubq_f32(vld1q_f32(sc.data() + s), vmxx)), e1 = exp4(vsubq_f32(vld1q_f32(sc.data() + s + 4), vmxx));
+                    vsum = vaddq_f32(vsum, vaddq_f32(e0, e1)); vst1q_f32(sc.data() + s, e0); vst1q_f32(sc.data() + s + 4, e1);
+                    int16x8_t pp = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(e0, v127))), vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(e1, v127))));
+                    vst1_s8(p8r + s, vqmovn_s16(pp));
+                }
+                float tt[4]; vst1q_f32(tt, vsum); sum = tt[0] + tt[1] + tt[2] + tt[3];
+            }
+#endif
+            for (; s < L2; s++) { float e = exp_poly(sc[s] - mx); sum += e; sc[s] = e; float v = e * 127.0f; v = (v + 12582912.0f) - 12582912.0f; p8r[s] = (int8_t)(int)v; }
+            float emax_u = 1.0f;
+            if (nfl) {
+                float *efr = &S.ef[(size_t)i * 64];
+                for (int k = 0; k < nfl; k++) { efr[k] = sc[fpos[k]]; sc[fpos[k]] = 0.f; }
+                emax_u = maxf_n(sc.data(), L2); if (!(emax_u > 1e-30f)) emax_u = 1e-30f;
+                const float k127 = 127.0f / emax_u; int u = 0;
+#if HAVE_NEON
+                float32x4_t vk = vdupq_n_f32(k127);
+                for (; u + 8 <= L2; u += 8) {
+                    int16x8_t pp = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(sc.data() + u), vk))), vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(sc.data() + u + 4), vk))));
+                    vst1_s8(p8r + u, vqmovn_s16(pp));
+                }
+#endif
+                for (; u < L2; u++) { float v = sc[u] * k127; v = (v + 12582912.0f) - 12582912.0f; p8r[u] = (int8_t)(int)v; }
+            }
+            if (L2p > L2) memset(p8r + L2, 0, (size_t)(L2p - L2));
+            S.spv[i] = emax_u / (127.0f * sum);
+            S.sum[i] = sum;
+        }
+    };
+    if (POOL.n > 1 && Mf >= 16) POOL.split(Mf, 4, sm_fn); else sm_fn(0, Mf, 0);
+
+    // 3) PL P*V (K=L2p, N=64 <= 256 -> V8_pad da o dung bo cuc block-major!)
+    S.b_v.resize((size_t)L2p * 64);
+    memcpy(S.b_v.data(), V8_h, (size_t)L2 * 64);
+    if (L2p > L2) memset(S.b_v.data() + (size_t)L2 * 64, 0, (size_t)(L2p - L2) * 64);
+    S.c_pv.resize((size_t)Mf * 64);
+    tp0 = now_s();
+    if (!be.gemm32_raw(S.p8.data(), S.b_v.data(), Mf, L2p, 64, S.c_pv.data(), true)) return false;
+    if (pl_time_out) *pl_time_out += now_s() - tp0;
+    if (pl_calls_out) (*pl_calls_out)++;
+
+    // 4) Nhan scale spv * vscale + cong cot FP (4 luong, 100% Bit-Exact voi attn_head_fast)
+    auto out_fn = [&](int i0, int i1, int) {
+        for (int i = i0; i < i1; i++) {
+            const int t = S.fast_rows[i];
+            const int32_t *cpv = &S.c_pv[(size_t)i * 64];
+            float *out = o_base + (size_t)t * o_stride + head_off;
+            const float spv = S.spv[i];
+#if HAVE_NEON
+            float32x4_t vsp = vdupq_n_f32(spv);
+            for (int j = 0; j < 16; j++)
+                vst1q_f32(out + 4 * j, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vld1q_s32(cpv + 4 * j)), vsp), vld1q_f32(vs_h + 4 * j)));
+#else
+            for (int dd = 0; dd < 64; dd++) out[dd] = (float)cpv[dd] * spv * vs_h[dd];
+#endif
+            if (nfl) {
+                const float *efr = &S.ef[(size_t)i * 64]; const float sum = S.sum[i];
+                for (int k = 0; k < nfl; k++) { const float w = efr[k] / sum; const float *vv = VF_h + (size_t)fpos[k] * 64; for (int dd = 0; dd < 64; dd++) out[dd] += w * vv[dd]; }
+            }
+        }
+    };
+    if (POOL.n > 1 && Mf >= 16) POOL.split(Mf, 8, out_fn); else out_fn(0, Mf, 0);
+
+    long dummy_at[2][5] = {};
+    long (*at_ptr)[5] = AT ? AT : dummy_at;
+    at_ptr[0][0] += Mf; at_ptr[0][nfl ? 2 : 1] += Mf;
+
+    // 5) Cac hang q ngoai lai hiem (slow_rows) -> giu nguyen attend_head vo huong
+    if (!S.slow_rows.empty()) {
+        std::vector<float> sc(L2), p(L2), scb(L2 + 16); std::vector<int8_t> q8(64), p8b(L2 + 16);
+        for (int t : S.slow_rows) {
+            attend_head(qs_base + (size_t)t * q_stride + head_off, 64, at, scaling, pf[t] != 0, L2 - 1,
+                        K8_h, V8_h, KF_h, VF_h, kcol_h, fl_h, vs_h, o_base + (size_t)t * o_stride + head_off,
+                        true, scb.data(), p8b.data(), sc, p, q8, at_ptr, 0);
+        }
+    }
+    return true;
+}
+
 // Luong nen nap truoc trong so encoder (file duoc mmap): cham tung trang theo thu tu dung de doc dia chay song song voi tinh toan.
 // Chi doc bo nho chi-doc nen khong co tranh chap du lieu; lan chay sau (cache nong) thi gan nhu khong ton gi. Tat bang RT_NOPREFETCH=1.
 struct Prefetch {
@@ -1250,6 +1868,10 @@ static std::vector<float> encode_audio(Pkg &P, Runner &R, const std::vector<floa
     std::vector<int8_t> K8((size_t)H * L2 * D), V8((size_t)H * L2 * D); std::vector<float> KF((size_t)H * L2 * D), VF((size_t)H * L2 * D); std::vector<uint8_t> kcol((size_t)H * L2); std::vector<std::vector<int>> flist(H);
     std::vector<uint8_t> fl, pf(L2);
     const bool fast = (D == 64) && !getenv("RT_NOFAST");
+    const bool use_pl_attn = fast && R.be.has_raw_gemm32() && !getenv("RT_NO_PL_ATTN");
+    int pl_attn_min_m = 48; if (const char *em = getenv("RT_ATTN_PL_MIN")) pl_attn_min_m = std::max(16, atoi(em));
+    PlAttnScratch pl_att_scr;
+    double att_pl_s = 0.0; int att_pl_calls = 0;
     for (int li = 0; li < P.e_layers; li++) {
         const Attn &at = P.eatt[li];
         POOL.split(L2, 8, [&](int ra, int rb, int) { for (int t = ra; t < rb; t++) layer_norm_row(&h[(size_t)t * d], P.e_ln1w[li], P.e_ln1b[li], &a_in[(size_t)t * d], d, (float)P.e_ln_eps); });
@@ -1268,18 +1890,31 @@ static std::vector<float> encode_audio(Pkg &P, Runner &R, const std::vector<floa
                 for (; c < d; c++) dst[c] = src[c] * P.e_qscale;
             }
         });
-        POOL.split(H, 1, [&](int h0, int h1, int) { for (int hh = h0; hh < h1; hh++) { flist[hh].clear(); for (int s = 0; s < L2; s++) {
-            const float *kr = &qkv[(size_t)s * 3 * d + d + hh * D], *vr = &qkv[(size_t)s * 3 * d + 2 * d + hh * D]; const size_t base = ((size_t)hh * L2 + s) * D; bool col = pf[s] != 0; float mk = 0.f;
-            for (int c = 0; c < D; c++) { mk = fmaxf(mk, fabsf(kr[c])); const float vsc = vscale[hh * D + c]; if (fabsf(vr[c]) > 127.5f * vsc) col = true;
-                float r1 = nearbyintf(kr[c] / at.sk); K8[base + c] = (int8_t)(r1 > 127.f ? 127.f : (r1 < -128.f ? -128.f : r1));
-                float r2 = nearbyintf(vr[c] / vsc); V8[base + c] = (int8_t)(r2 > 127.f ? 127.f : (r2 < -128.f ? -128.f : r2)); KF[base + c] = kr[c]; VF[base + c] = vr[c]; }
-            if (mk > thr_k) col = true; kcol[(size_t)hh * L2 + s] = col; if (col) flist[hh].push_back(s); } } });
+        POOL.split(H, 1, [&](int h0, int h1, int) { for (int hh = h0; hh < h1; hh++) { flist[hh].clear(); const float *vs_h = vscale + hh * D; for (int s = 0; s < L2; s++) {
+            const float *kr = &qkv[(size_t)s * 3 * d + d + hh * D], *vr = &qkv[(size_t)s * 3 * d + 2 * d + hh * D]; const size_t base = ((size_t)hh * L2 + s) * D;
+            bool col = quant_kv_row(kr, vr, vs_h, D, at.sk, thr_k, pf[s] != 0, &K8[base], &V8[base], &KF[base], &VF[base]);
+            kcol[(size_t)hh * L2 + s] = col; if (col) flist[hh].push_back(s); } } });
         lp.lap(ph_kv);
-        POOL.split(L2 * H, 1, [&](int i0, int i1, int tid) {
-            std::vector<float> sc(L2), p(L2); std::vector<int8_t> q8(D), p8b(L2 + 16); std::vector<float> scb(L2 + 16);
-            for (int it = i0; it < i1; it++) { const int hh = it / L2, t = it % L2; const size_t hb = (size_t)hh * L2 * D;      // theo dau: K/V cua 1 dau (~44 KB) duoc dung lai cho L2 truy van lien tiep
-                attend_head(&qs[(size_t)t * d + hh * D], D, at, 1.0f, pf[t] != 0, L2 - 1, &K8[hb], &V8[hb], &KF[hb], &VF[hb], &kcol[(size_t)hh * L2], flist[hh], vscale + hh * D, &o[(size_t)t * d + hh * D], fast, scb.data(), p8b.data(), sc, p, q8, ATT_ENC[tid], 0); }
-        });
+        if (use_pl_attn) {
+            for (int hh = 0; hh < H; hh++) {
+                const size_t hb = (size_t)hh * L2 * D;
+                if (!attn_head_pl_batch(R.be, qs.data(), d, hh * D, L2, at, 1.0f, pf.data(),
+                                        &K8[hb], &V8[hb], &KF[hb], &VF[hb], &kcol[(size_t)hh * L2], flist[hh], vscale + hh * D,
+                                        o.data(), d, pl_attn_min_m, pl_att_scr, ATT_ENC[0], &att_pl_s, &att_pl_calls)) {
+                    POOL.split(L2, 8, [&](int t0_a, int t1_a, int tid) {
+                        std::vector<float> sc(L2), p(L2); std::vector<int8_t> q8(D), p8b(L2 + 16); std::vector<float> scb(L2 + 16);
+                        for (int t = t0_a; t < t1_a; t++)
+                            attend_head(&qs[(size_t)t * d + hh * D], D, at, 1.0f, pf[t] != 0, L2 - 1, &K8[hb], &V8[hb], &KF[hb], &VF[hb], &kcol[(size_t)hh * L2], flist[hh], vscale + hh * D, &o[(size_t)t * d + hh * D], fast, scb.data(), p8b.data(), sc, p, q8, ATT_ENC[tid], 0);
+                    });
+                }
+            }
+        } else {
+            POOL.split(L2 * H, 1, [&](int i0, int i1, int tid) {
+                std::vector<float> sc(L2), p(L2); std::vector<int8_t> q8(D), p8b(L2 + 16); std::vector<float> scb(L2 + 16);
+                for (int it = i0; it < i1; it++) { const int hh = it / L2, t = it % L2; const size_t hb = (size_t)hh * L2 * D;      // theo dau: K/V cua 1 dau (~44 KB) duoc dung lai cho L2 truy van lien tiep
+                    attend_head(&qs[(size_t)t * d + hh * D], D, at, 1.0f, pf[t] != 0, L2 - 1, &K8[hb], &V8[hb], &KF[hb], &VF[hb], &kcol[(size_t)hh * L2], flist[hh], vscale + hh * D, &o[(size_t)t * d + hh * D], fast, scb.data(), p8b.data(), sc, p, q8, ATT_ENC[tid], 0); }
+            });
+        }
         lp.lap(ph_att);
         R.be.hint_next_dyn(&P.EG(li, 2));
         R.gemm(P.EG(li, 1), o.data(), L2, tmp.data(), nullptr); lp.lap(ph_gemm);
@@ -1311,7 +1946,7 @@ static std::vector<float> encode_audio(Pkg &P, Runner &R, const std::vector<floa
         const double pre = ST.ps_pre - e0.ps_pre, rq = ST.ps_rq - e0.ps_rq, i32 = ST.ps_i32 - e0.ps_i32, dg = ST.ps_dig - e0.ps_dig, pl = ST.pl_wall - e0.pl_wall, dyn = ST.t_dyn - e0.t_dyn, hw = ST.pl_hw - e0.pl_hw;
         fprintf(stderr, "[encoder] GEMM %.2f s = PL %.2f (nap dong %.2f, PL chay thuc %.2f, chep A/C %.2f) + tien xu ly/luong tu hoa %.2f + requant %.2f + int32->f32 %.2f + chu so du phong %.2f + con lai %.2f | %ld luot PL, %ld hang fallback day du, %ld hang bao hoa\n",
                 ph_gemm, pl, dyn, hw, pl - dyn - hw, pre, rq, i32, dg, ph_gemm - pl - pre - rq - i32 - dg, ST.passes - e0.passes, ST.rows_dig - e0.rows_dig, ST.rows_sat - e0.rows_sat);
-        fprintf(stderr, "[encoder] PS ngoai GEMM: attention %.2f s | dung K/V int8 %.2f | LayerNorm %.2f | GELU %.2f | cong tat (residual/pos) %.2f | khac %.2f%s\n", ph_att, ph_kv, ph_ln, ph_gelu, ph_res, ph_misc,
+        fprintf(stderr, "[encoder] PS ngoai GEMM: attention %.2f s (PL attn %.2f s, %d luot) | dung K/V int8 %.2f | LayerNorm %.2f | GELU %.2f | cong tat (residual/pos) %.2f | khac %.2f%s\n", ph_att, att_pl_s, att_pl_calls, ph_kv, ph_ln, ph_gelu, ph_res, ph_misc,
                 pfp >= 0 ? "" : " | (prefetch tat)");
         if (pfp >= 0) fprintf(stderr, "[encoder] luong nap truoc: da cham %.0f%% trong so khi encoder xong\n", pfp);
     }
@@ -1563,6 +2198,68 @@ static int selftest() {
         const bool ok = (diff_rms == 0 && diff_ln == 0 && diff_add == 0); bad += !ok;
         printf("[selftest] NEON bit-exact (rms_norm=%ld, layer_norm=%ld, add_inplace=%ld khac)  %s\n", diff_rms, diff_ln, diff_add, ok ? "OK" : "LOI");
     }
+    // 5b) quant_kv_row (NEON bit-exact so voi vo huong, bao gom bien 0.5/127.5)
+    {
+        long diff_k8 = 0, diff_v8 = 0, diff_col = 0; const int D = 64;
+        std::vector<float> kr(D), vr(D), vs(D), kf(D), vf(D);
+        std::vector<int8_t> k1(D), v1(D), k2(D), v2(D);
+        for (int it = 0; it < 200; it++) {
+            float sk = (float)urand(0.01, 0.2); float thr_k = 127.5f * sk;
+            for (int c = 0; c < D; c++) {
+                vs[c] = (float)urand(0.01, 0.2);
+                if (it < 4 && c < 8) { static const float bnd[8] = {-128.5f, -127.5f, -1.5f, -0.5f, 0.5f, 1.5f, 127.5f, 128.5f}; kr[c] = bnd[c] * sk; vr[c] = bnd[c] * vs[c]; }
+                else { kr[c] = (float)urand(-140.0 * sk, 140.0 * sk); vr[c] = (float)urand(-140.0 * vs[c], 140.0 * vs[c]); }
+            }
+            bool c1 = quant_kv_row(kr.data(), vr.data(), vs.data(), D, sk, thr_k, (it & 1) != 0, k1.data(), v1.data(), kf.data(), vf.data());
+            bool c2 = (it & 1) != 0; float mk = 0.f;
+            for (int c = 0; c < D; c++) {
+                mk = fmaxf(mk, fabsf(kr[c])); if (fabsf(vr[c]) > 127.5f * vs[c]) c2 = true;
+                float r1 = nearbyintf(kr[c] / sk);    k2[c] = (int8_t)(r1 > 127.f ? 127.f : (r1 < -128.f ? -128.f : r1));
+                float r2 = nearbyintf(vr[c] / vs[c]); v2[c] = (int8_t)(r2 > 127.f ? 127.f : (r2 < -128.f ? -128.f : r2));
+                if (k1[c] != k2[c]) diff_k8++;
+                if (v1[c] != v2[c]) diff_v8++;
+            }
+            if (mk > thr_k) c2 = true;
+            if (c1 != c2) diff_col++;
+        }
+        const bool ok = (diff_k8 == 0 && diff_v8 == 0 && diff_col == 0); bad += !ok;
+        printf("[selftest] NEON quant_kv_row bit-exact (k8=%ld, v8=%ld, col=%ld khac)  %s\n", diff_k8, diff_v8, diff_col, ok ? "OK" : "LOI");
+    }
+    // 5c) Level 3B-1: attn_head_pl_batch (block-major K^T + P*V) bit-exact so voi attend_head (gom L2=344 > 256, nf>0, va qrow)
+    {
+        SoftBackend sb; PlAttnScratch scr;
+        long diff_bits = 0, total_el = 0;
+        const int lens[2] = {164, 344};
+        for (int ci = 0; ci < 2; ci++) {
+            const int L2 = lens[ci], D = 64;
+            Attn at{}; at.sq = 0.05f; at.sk = 0.06f; at.fac = at.sq * at.sk; at.scaling = 1.0f;
+            std::vector<float> qs((size_t)L2 * D), KF((size_t)L2 * D), VF((size_t)L2 * D), vs(D), o_ref((size_t)L2 * D), o_pl((size_t)L2 * D);
+            std::vector<int8_t> K8((size_t)L2 * D), V8((size_t)L2 * D);
+            std::vector<uint8_t> kcol(L2, 0), pf(L2, 0);
+            std::vector<int> fl;
+            for (int c = 0; c < D; c++) vs[c] = (float)urand(0.01, 0.1);
+            for (int s = 0; s < L2; s++) {
+                if (s % 41 == 3) { kcol[s] = 1; fl.push_back(s); }
+                if (s % 53 == 7) pf[s] = 1;
+                for (int c = 0; c < D; c++) {
+                    qs[(size_t)s * D + c] = (float)urand(-4.0, 4.0);
+                    K8[(size_t)s * D + c] = (int8_t)(urand(-120, 120));
+                    V8[(size_t)s * D + c] = (int8_t)(urand(-120, 120));
+                    KF[(size_t)s * D + c] = (float)K8[(size_t)s * D + c] * at.sk;
+                    VF[(size_t)s * D + c] = (float)V8[(size_t)s * D + c] * vs[c];
+                }
+            }
+            long at_cnt[2][5] = {};
+            std::vector<float> sc(L2), p(L2), scb(L2 + 16); std::vector<int8_t> q8(D), p8b(L2 + 16);
+            for (int t = 0; t < L2; t++)
+                attend_head(&qs[(size_t)t * D], D, at, 1.0f, pf[t] != 0, L2 - 1, K8.data(), V8.data(), KF.data(), VF.data(), kcol.data(), fl, vs.data(), &o_ref[(size_t)t * D], true, scb.data(), p8b.data(), sc, p, q8, at_cnt, 0);
+            bool ran = attn_head_pl_batch(sb, qs.data(), D, 0, L2, at, 1.0f, pf.data(), K8.data(), V8.data(), KF.data(), VF.data(), kcol.data(), fl, vs.data(), o_pl.data(), D, 48, scr, nullptr);
+            if (!ran) diff_bits += 1;
+            for (size_t i = 0; i < o_ref.size(); i++) { total_el++; if (memcmp(&o_ref[i], &o_pl[i], 4)) diff_bits++; }
+        }
+        const bool ok = (diff_bits == 0); bad += !ok;
+        printf("[selftest] PL Encoder Attention bit-exact (L2=164,344): %ld/%ld float khac  %s\n", diff_bits, total_el, ok ? "OK" : "LOI");
+    }
     // 6) spec_lookup & SentenceStreamer
     {
         std::vector<int> h = {10, 20, 30, 40, 50, 60, 70, 20, 30, 40};
@@ -1616,7 +2313,13 @@ static int run_utterance(Pkg &P, Runner &R, Model &M, const Vocab *V, const RunC
     std::vector<int> teacher; if (!cfg.teacher_f.empty()) { auto tb = read_all(cfg.teacher_f); const int32_t *p = (const int32_t *)tb.data(); for (size_t i = 0; i < tb.size() / 4; i++) teacher.push_back(p[i]); }
     const int max_new = cfg.max_new < 0 ? P.max_new : cfg.max_new;
     const int steps = teacher.empty() ? max_new : (int)teacher.size();
-    const int spec_k = (teacher.empty() && cfg.top5_f.empty() && cfg.logits_f.empty()) ? std::max(0, std::min(cfg.spec_k, 15)) : 0;
+    const bool auto_nospec = R.be.prefer_no_spec() && !getenv("RT_FORCE_SPEC");
+    const int spec_k = (teacher.empty() && cfg.top5_f.empty() && cfg.logits_f.empty() && !auto_nospec)
+                     ? std::max(0, std::min(cfg.spec_k, 15)) : 0;
+    if (cfg.spec_k > 0 && auto_nospec) {
+        static bool logged_nospec = false;
+        if (!logged_nospec) { fprintf(stderr, "[decode] Level 2/3A GEMV64 4xHP: tu dong tat spec_k=%d -> 0 (dat RT_FORCE_SPEC=1 neu muon ep)\n", cfg.spec_k); logged_nospec = true; }
+    }
     const int Pn = (int)ids.size(), hid = P.hid;
     M.new_cache(Pn + steps + spec_k + 4);
     std::vector<float> x((size_t)Pn * hid);
@@ -1763,6 +2466,16 @@ static int run_utterance(Pkg &P, Runner &R, Model &M, const Vocab *V, const RunC
     printf("  PL wall %.1f ms/token (phan cung %.1f ms/token, %ld luot) | PS (con lai) %.1f ms/token | fallback: %ld hang chu so, %ld hang bao hoa / %d token\n",
            1e3 * (d1.pl_wall - d0.pl_wall) / std::max(nt, 1), 1e3 * (d1.pl_hw - d0.pl_hw) / std::max(nt, 1), d1.passes - d0.passes,
            1e3 * (t_dec - (d1.pl_wall - d0.pl_wall)) / std::max(nt, 1), d1.rows_dig - d0.rows_dig, d1.rows_sat - d0.rows_sat, nt);
+    if (R.be.has_perf_counters() && d1.cyc_busy > d0.cyc_busy) {
+        double cb = (double)(d1.cyc_busy - d0.cyc_busy);
+        double mhz = R.be.pl_mhz();
+        printf("  PL perf (%.0fMHz): busy %.1f ms/token | fetch_B %.1f%% | wait_gbuf %.1f%% | core_run %.1f%% | drain %.1f%%\n",
+               mhz, (cb / (mhz * 1000.0)) / std::max(nt, 1),
+               100.0 * (double)(d1.cyc_fetch_b   - d0.cyc_fetch_b)   / cb,
+               100.0 * (double)(d1.cyc_wait_gbuf - d0.cyc_wait_gbuf) / cb,
+               100.0 * (double)(d1.cyc_core_run  - d0.cyc_core_run)  / cb,
+               100.0 * (double)(d1.cyc_drain     - d0.cyc_drain)     / cb);
+    }
     {
         double tot = 1e3 * t_dec / std::max(nt, 1), sum = 0; printf("  PS chi tiet (ms/token): ");
         const double nt1 = std::max(nt, 1); double pre = 1e3 * (d1.ps_pre - d0.ps_pre) / nt1, rq = 1e3 * (d1.ps_rq - d0.ps_rq) / nt1, i32 = 1e3 * (d1.ps_i32 - d0.ps_i32) / nt1, dg = 1e3 * (d1.ps_dig - d0.ps_dig) / nt1;

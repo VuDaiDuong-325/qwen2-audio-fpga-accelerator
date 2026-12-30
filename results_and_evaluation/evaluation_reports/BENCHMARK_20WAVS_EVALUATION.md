@@ -1,186 +1,125 @@
-# Mode 1 (100% PS) vs. Mode 2 (PS + PL Persistent `--serve` + Persistent Piper TTS) Benchmark Results on Xilinx Kria KR260 (`v2`)
+# Mode 1 (100% PS) vs. Mode 2 (PS + PL Hybrid Dual-Engine Accelerator) Benchmark Results on Xilinx Kria KR260 (`Level 3 @ 250 MHz`)
 
 * **Target Platform:** Xilinx Kria KR260 Robotics Starter Kit (Zynq UltraScale+ MPSoC `XCK26-SFVC784-2LV-C`)
 * **Processing System (PS):** Quad-Core ARM Cortex-A53 @ 1.33 GHz (4 threads, ARMv8 NEON SIMD)
-* **Programmable Logic (PL):** `16×16` Output-Stationary INT8 GEMM Accelerator @ **200 MHz** (`102.4 GOPS` peak, `3.652 W` total chip power)
-* **Model:** `tranquangchung/qwen2-audio-dialogue` (32-layer Whisper Audio Encoder + Audio Projector + 24-layer Qwen2-0.5B LLM, quantized to **INT8 P1.5**)
-* **Runtime Optimizations (`v2`):** Persistent `--serve` CMA daemon (`0.00 s` reload after init), `--max-m 256` (`-82%` Encoder PL passes), Ping-Pong dual-slot CMA double buffering (`dyn[2]`), single-pass 3-digit outlier fallback, and greedy-exact Prompt-Lookup Speculative Decoding (`--spec-k 8`)
+* **Programmable Logic (PL):**
+  * **Baseline (`PL v6`, `0x0006_0001` @ `200 MHz`):** `16×16` Output-Stationary INT8 GEMM (`102.4 GOPS` peak, `320 DSP`, `3.652 W` on-chip).
+  * **Official Benchmarked Milestone (`PL Level 3`, `0x0009_0001` @ `250 MHz`):** **Hybrid Dual-Engine** (`16×16` OS INT8 GEMM `128.0 GOPS` + `64-MAC` Streaming GEMV over `4×HP0..HP3` `512-bit`, `34,721 LUT = 29.65%`, `385 DSP = 30.85%`, `104.5 BRAM = 72.57%`, `20 URAM = 31.25%`, `WNS = +0.003 ns`, `4.328 W` Vivado post-route on-chip power).
+  * **Hardened RTL Release (`PL Level 3A v3.1`, `0x0009_0002` @ `250 MHz`):** Identical bit-exact compute datapath hardened for full AMBA AXI4-Lite compliance (`B`/`R` back-pressure, 4-lane `WSTRB`, `BUSY` write/start protection, 12-bit non-aliasing address decode), S2MM DMA error propagation (`SLVERR`/`DECERR`/`INTERR` on both GEMM and GEMV64), URAM `OREG` pipelining, and `interconnect_aresetn` cleanup (`34,657 LUT = 29.59%`, `385 DSP = 30.85%`, `104.5 BRAM = 72.57%`, `20 URAM = 31.25%`, `WNS = +0.026 ns`, `4.444 W` on-chip, `0` warnings at `write_bitstream`, `77/77` Vivado `xsim` tests PASS).
+* **Model:** `tranquangchung/qwen2-audio-dialogue` (32-layer Whisper-large Audio Encoder + Audio Projector + 24-layer Qwen2-0.5B LLM, quantized to **INT8 P1.5**)
+* **Runtime Optimizations (`SW v3.1`):** Persistent `--serve` CMA daemon (`0.00 s` weight reload after init), `madvise(MADV_DONTNEED)` page-cache reclamation (`19/20` WAVs with `enc_dyn = 0.00 s`), `--max-m 256` (`-82%` Encoder PL launches), Ping-Pong dual-slot CMA double buffering (`dyn[2]`), single-pass 3-digit outlier fallback, NEON `quant_kv_row`, `4×HP` striped weight sharing (`0 MB` extra CMA), and Level 3B zero-RTL Encoder Attention offload (`Q×K^T`, `P×V`).
 * **TTS Engine (Speech-to-Speech):** Persistent Piper Neural TTS (`en_US-lessac-medium.onnx`, `--json-input`, `22,050 Hz` 16-bit mono PCM output in [`../tts_output_wavs/`](../tts_output_wavs/))
-* **Dataset:** **20 `.wav` files** (`16 kHz`, mono) — 14 in-domain queries (`01.wav`–`14.wav`) and 6 Out-of-Distribution (OOD) queries (`15_voiceassistant.wav`–`20_alpacaaudio.wav`)
+* **Dataset:** **20 `.wav` files** (`16 kHz`, mono) — 14 in-domain queries (`01.wav`–`14.wav`) and 6 unseen Out-of-Distribution (OOD) queries (`15_voiceassistant.wav`–`20_alpacaaudio.wav`)
+* **Generation Config:** `max_new_tokens = 200`, `threads = 4`, Greedy Decoding (`do_sample = False`)
 
 ---
 
-## 1. Aggregate Performance & Speech-to-Speech Summary (`v2`)
+## 1. End-to-End Hardware/Software Evolution Across 20 WAVs (`PL v6 → Level 1 → Level 2 → Level 3 @ 250 MHz`)
 
-| Evaluation Metric (20 WAVs, `1,451` tokens) | Mode 1: `100% PS` (4-Core ARM A53) | Mode 2: `PS + PL` (`v2`, KR260 @ 200 MHz) | Improvement / Speedup |
-| :--- | :---: | :---: | :---: |
-| **Bit-True Output Match (`PS + PL` vs. `100% PS`)** | Baseline (`100%`) | **`100.00%`** (`0.00%` WER, `tok_diff = 0`) | **100% Bit-Exact on 20/20 files** |
-| **Log-Mel Spectrogram (20 WAVs)** | `3.30 s` (`0.165 s/wav`) | **`2.90 s`** (`0.145 s/wav`) | **`3.70x`** faster than unoptimized baseline |
-| **Audio Encoder (32-layer Whisper, 20 WAVs)** | `3,771.56 s` (`188.58 s/wav`) | **`150.69 s`** (`7.53 s/wav`) | **`25.02x` faster** (`-82%` PL launches) |
-| **LLM Prefill (24-layer Qwen2, 20 WAVs)** | `1,658.42 s` (`82.92 s/wav`) | **`48.20 s`** (`2.41 s/wav`) | **`34.45x` faster** |
-| **LLM Decode (`1,451` tokens, `spec_k = 8`)** | `1,002.66 s` (`1.46 tok/s`) | **`308.94 s`** (`4.72 tok/s`) | **`3.25x` faster** (peak `5.05 tok/s`; `10/56` spec accepted) |
-| **Total LLM Inference Time (20 WAVs)** | **`6,435.94 s`** (`321.80 s/wav`) | **`510.73 s`** (`25.54 s/wav`) | **`12.60x` faster** |
-| **Peak Single-Query Speedup (`11.wav`, 10 tokens)** | `165.87 s` | **`7.52 s`** | **`22.06x` faster** |
-| **Mode 2 Breakdown: PL Compute / PS Ops / DMA Xfer** | `0% / 100% / 0%` | **`371.32 s` (`72.7%`) / `130.92 s` (`25.6%`) / `8.48 s` (`1.7%`)** | Avg DMA & Cache overhead: **`0.42 s/wav`** |
-| **Mode 2 CMA Weight Load (20 WAVs)** | — | **`2.77 s` (1x via `--serve`)** | **`0.00 s`** on all 19 subsequent queries |
-| **One-Time Cold-Start Overhead (Excluded from Steady-State)** | — | `CMA Init: 2.77 s` \| `Warm-up: 9.53 s` \| `TTS Init: 3.74 s` | Transparent MLPerf-style cold-start separation |
-| **Persistent Piper TTS Synthesis (20 WAVs)** | — | **`235.46 s`** (`11.77 s/wav`) | **`RTF = 0.562`** (`419.12 s` total audio, `17.63 MB`) |
-| **Full Speech-to-Speech Latency (`Mode 2 + TTS`)** | — | **`746.19 s`** (**`37.31 s/wav`**) | **`8.87 s`** end-to-end `.wav -> .wav` on `11.wav` |
+Across all **20 spoken queries (`1,451` generated tokens)**, upgrading the FPGA architecture from single-engine `PL v6` (`200 MHz`) to the **Hybrid Dual-Engine `Level 3` (`250 MHz`)** reduces total end-to-end LLM inference time from **`6,429.65 s` (`107.2 min`)** on 4-core ARM Cortex-A53 down to **`218.71 s` (`3.65 min`, `10.94 s/wav`)** — achieving **`29.40x` average speedup** (**`37.08x` peak** on `11.wav`), **`19.24 tok/s` average / `21.88 tok/s` peak decode throughput**, and **`100.00%` Bit-True output agreement (`0.00%` WER, `0` token mismatches)**.
 
----
+| Metric (Full 20 WAVs Measured on KR260) | Baseline `SW v2.1 + PL v6` (`200 MHz`) | `Level 1` (`0x0007_0001`, `200 MHz`) | `Level 2 Opt 2B` (`0x0008_0001`, `200 MHz`) | **`Level 3` (`0x0009_0001`, `250 MHz`) ★** | `Level 3` vs. `PL v6` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Mode 1 (`100% PS`) Total / Avg** | `6,435.94 s` (`321.80 s`) | `6,463.94 s` (`323.20 s`) | `6,511.87 s` (`325.59 s`) | **`6,429.65 s` (`321.48 s`)** | 4-core ARM A53 reference |
+| **Audio Encoder (`Mode 2`, 20 WAVs)** | `150.69 s` (`25.02x`) | `141.23 s` (`26.80x`) | `141.74 s` (`26.57x`) | **`103.76 s` (`36.24x`)** | **`-31.1%` (`-46.93 s`)** |
+| **LLM Prefill (`Mode 2`, 20 WAVs)** | `48.20 s` (`34.45x`) | `46.53 s` (`35.76x`) | `46.78 s` (`35.46x`) | **`35.02 s` (`47.37x`)** | **`-27.3%` (`-13.18 s`)** |
+| **LLM Decode (`Mode 2`, `1,451` tokens)** | `308.94 s` (`3.25x`) | `275.16 s` (`3.67x`) | `91.04 s` (`11.91x`) | **`77.01 s` (`13.08x`)** | **`4.01x` faster (`-75.1%`)** |
+| **Total `Mode 2` Inference (`total_s`)** | `510.73 s` (`25.54 s`) | `465.82 s` (`23.29 s`) | `281.95 s` (`14.10 s`) | **`218.71 s` (`10.94 s/wav`)** | **`2.34x` faster (`-57.2%`)** |
+| **End-to-End Speedup (Avg / Peak)** | `12.60x` / `22.06x` | `13.88x` / `23.82x` | `23.10x` / `29.02x` | **`29.40x` / `37.08x` (`11.wav`)** | **`+16.80x` avg / `+15.02x` peak** |
+| **Group Speedup (`Orig 14` / `OOD 6`)** | `13.23x` / `10.72x` | `14.51x` / `11.98x` | `23.62x` / `21.48x` | **`30.04x` / `27.27x`** | Consistent on unseen OOD (`19.53 tok/s`) |
+| **Decode Throughput Avg / Peak (`tok/s`)** | `4.72` / `5.05` | `5.31` / `5.68` | `17.67` / `20.17` | **`19.24` / `21.88 tok/s`** | **`4.08x` avg / `4.33x` peak** |
+| **PS↔PL Data Transfer (`M2 Xfer`)** | `8.48 s` (`0.42 s/wav`) | `9.27 s` (`0.46 s/wav`) | `6.69 s` (`0.33 s/wav`) | **`4.22 s` (`0.21 s/wav`, `1.9%`)** | **`-50.2%`** (`19/20` `enc_dyn = 0`) |
+| **Piper TTS Steady-State (20 WAVs)** | `235.46 s` (`RTF 0.562`) | `231.61 s` (`RTF 0.559`) | `256.24 s` (`RTF 0.561`) | **`232.77 s` (`11.64 s`, `RTF 0.563`)** | 20/20 `.wav` (`413.47 s` total audio) |
+| **Full S2S (`M2 + TTS`) Avg / Fastest** | `37.31 s` / `8.87 s` | `34.87 s` / `8.22 s` | `26.91 s` / `7.22 s` | **`22.57 s/wav` / `5.85 s` (`11.wav`)** | **`-39.5%` conversational latency** |
+| **FPGA Utilization (`LUT / DSP / BRAM / URAM`)** | `19.4% / 25.6% / 66.3% / 12.5%` | `20.6% / 25.6% / 70.5% / 12.5%` | `29.4% / 36.0% / 72.6% / 31.3%` | **`29.65% / 30.85% / 72.57% / 31.25%`** | Compact `< 30%` LUT, `385` DSP |
+| **Vivado On-Chip Power / Efficiency** | `3.65 W` (`1.29 tok/J`) | `3.86 W` (`1.37 tok/J`) | `4.09 W` (`4.32 tok/J`) | **`4.33 W` (`4.45` avg / `5.06` peak `tok/J`)** | **`3.45x` chip energy efficiency** |
+| **Bit-True Match (`WordSim / WER`)** | `100.0% / 0.0%` | `100.0% / 0.0%` | `100.0% / 0.0%` | **`100.00% / 0.00%` (`1,451` tok)** | **100% Bit-Exact on 20/20 WAVs** |
 
-## 2. Per-WAV Speech-to-Speech & Hardware Breakdown Table (`v2`)
+> **Hardware Performance Counters & Microbenchmark Verification (`Level 3 @ 250 MHz`):**
+> * On-board hardware performance counters across `152,751` PL launches confirm **`~13.3 GB/s`** sustained DDR4 read bandwidth (`wait_gbuf = 16.46%`, `core_run = 83.04%`, `busy = 40.37 ms/tok`), confirming that the `64-MAC GEMV 4×HP @ 250 MHz` engine saturates the practical DDR4-2133 bandwidth ceiling of Kria KR260 under `W8A8`.
+> * Layer-by-layer validation (`run_all_functions.py`) passes **`41/41` GEMM layers bit-exact** with a peak measured throughput of **`126.16 GOPS` (`98.6%` of the `128.0 GOPS` theoretical peak)** on `L00/fc2`, while `gemm_test --sweep` passes `6/6` sizes (`512³ = 73.30 GOPS`, **`142.71x`** compute speedup over single-core PS).
+> * An independent Pure Mode 2 repeat run during the IEEE power suite confirmed **`218.13 s` (`10.91 s/wav`)** and **`19.45 tok/s` (`4.49 tok/J` chip-only)**.
 
-| Audio Query | Tokens | Mode 1 Total (`s`) | Mode 2 Total (`s`) | Mode 2 Enc / Pre / Dec (`s`) | Mode 2 Xfer (`s`) | Enc Passes | `SPEC` (`acc/dr`) | Speedup (`M1/M2`) | Piper TTS (`s`) | Output Audio (`s`) | TTS `RTF` | Full S2S (`M2+TTS`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `01.wav` | 86 | `391.62` | `30.59` | `9.1 / 2.8 / 18.5` | `0.44` | `262` | `0/0` | `12.80x` | `13.28` | `23.53` | `0.56` | `43.87 s` |
-| `02.wav` | 98 | `413.50` | `34.10` | `9.9 / 3.0 / 21.0` | `0.49` | `263` | `0/0` | `12.13x` | `16.95` | `30.37` | `0.56` | `51.05 s` |
-| `03.wav` | 64 | `264.80` | `21.39` | `5.7 / 2.0 / 13.6` | `0.31` | `135` | `0/0` | `12.38x` | `9.48` | `16.59` | `0.57` | `30.87 s` |
-| `04.wav` | 69 | `339.17` | `25.35` | `8.0 / 2.5 / 14.7` | `0.40` | `262` | `0/0` | `13.38x` | `10.98` | `19.99` | `0.55` | `36.33 s` |
-| `05.wav` | 63 | `258.66` | `21.09` | `5.6 / 2.0 / 13.4` | `0.31` | `135` | `0/0` | `12.26x` | `9.44` | `16.46` | `0.57` | `30.53 s` |
-| `06.wav` | 134 | `409.77` | `39.58` | `8.9 / 2.7 / 27.8` | `0.51` | `262` | `5/11` | `10.35x` | `23.40` | `40.47` | `0.58` | `62.98 s` |
-| `07.wav` | 67 | `429.02` | `29.87` | `12.1 / 3.3 / 14.3` | `1.46` | `264` | `0/0` | `14.36x` | `10.59` | `19.32` | `0.55` | `40.46 s` |
-| `08.wav` | 76 | `395.92` | `29.09` | `9.9 / 3.0 / 16.0` | `0.44` | `263` | `1/3` | `13.61x` | `12.25` | `21.79` | `0.56` | `41.34 s` |
-| `09.wav` | 75 | `329.59` | `26.12` | `7.5 / 2.5 / 16.1` | `0.38` | `262` | `0/0` | `12.62x` | `13.32` | `23.02` | `0.58` | `39.44 s` |
-| `10.wav` | 96 | `401.83` | `33.12` | `9.4 / 2.9 / 20.6` | `0.47` | `262` | `0/6` | `12.13x` | `14.05` | `25.17` | `0.56` | `47.17 s` |
-| **`11.wav`** | **10** | **`165.87`** | **`7.52`** | **`3.9 / 1.6 / 2.0`** | **`0.17`** | **`132`** | **`0/0`** | **`22.06x`** | **`1.35`** | **`2.48`** | **`0.55`** | **`8.87 s`** |
-| `12.wav` | 59 | `452.29` | `28.67` | `12.3 / 3.6 / 12.6` | `0.51` | `265` | `0/0` | `15.78x` | `9.07` | `16.20` | `0.56` | `37.74 s` |
-| `13.wav` | 25 | `257.23` | `13.79` | `6.3 / 2.2 / 5.2` | `0.29` | `157` | `0/0` | `18.65x` | `3.07` | `5.49` | `0.56` | `16.86 s` |
-| `14.wav` | 97 | `548.29` | `40.40` | `15.2 / 4.0 / 20.9` | `0.66` | `395` | `0/6` | `13.57x` | `15.29` | `27.35` | `0.56` | `55.69 s` |
-| `15_voiceassistant.wav` | 62 | `190.79` | `18.44` | `3.6 / 1.5 / 13.2` | `0.22` | `147` | `0/3` | `10.35x` | `11.27` | `19.86` | `0.57` | `29.71 s` |
-| `16_voiceassistant.wav` | 46 | `206.27` | `15.44` | `4.4 / 1.7 / 9.3` | `0.24` | `151` | `2/3` | `13.36x` | `8.81` | `15.73` | `0.56` | `24.25 s` |
-| `17_voiceassistant.wav` | 46 | `190.65` | `15.12` | `3.8 / 1.6 / 9.6` | `0.22` | `153` | `1/6` | `12.61x` | `7.15` | `13.00` | `0.55` | `22.27 s` |
-| `18_alpacaaudio.wav` | 127 | `237.32` | `32.57` | `3.6 / 1.4 / 27.4` | `0.32` | `153` | `1/12` | `7.29x` | `21.27` | `38.54` | `0.55` | `53.84 s` |
-| `19_alpacaaudio.wav` | 117 | `271.11` | `31.84` | `4.6 / 1.8 / 25.4` | `0.33` | `146` | `0/0` | `8.51x` | `19.81` | `35.59` | `0.56` | `51.65 s` |
-| `20_alpacaaudio.wav` | 34 | `282.24` | `16.64` | `7.0 / 2.3 / 7.2` | `0.32` | `278` | `0/6` | `16.96x` | `4.63` | `8.16` | `0.57` | `21.27 s` |
-| **Total / Average** | **1,451** | **`6,435.94`** | **`510.73`** | **`150.7 / 48.2 / 308.9`** | **`0.42`** | **−82%** | **`10/56`** | **`12.60x`** | **`11.77 s/wav`** | **`20.96 s/wav`** | **`0.562`** | **`37.31 s/wav`** |
+### Publication-Ready Figures (300 DPI PNG & Vector PDF)
+* **Figure 1 — End-to-End Inference Latency & Speedup Across 20 WAVs:** [PNG](figures/fig1_e2e_speedup_20wavs.png) | [PDF](figures/fig1_e2e_speedup_20wavs.pdf)
+* **Figure 2 — Phase-by-Phase Speedup (`Encoder` / `Prefill` / `Decode`) & Mode 2 Time Breakdown:** [PNG](figures/fig2_phase_and_runtime_breakdown.png) | [PDF](figures/fig2_phase_and_runtime_breakdown.pdf)
+* **Figure 4 — Measured GEMM Throughput (GOPS) & Roofline Analysis:** [PNG](figures/fig4_roofline_and_gemm_gops.png) | [PDF](figures/fig4_roofline_and_gemm_gops.pdf)
+* **Figure 5 — FPGA Resource Utilization (`XCK26`) & Level 3 On-Chip Power Breakdown:** [PNG](figures/fig5_fpga_resource_and_power.png) | [PDF](figures/fig5_fpga_resource_and_power.pdf)
+* **Figure 6 — Measured `TI INA260` SOM Power, `ZynqMP AMS` Die Thermal & `Streaming S2S TTFA` Ablation:** [PNG](figures/fig6_ina260_power_ttfa.png) | [PDF](figures/fig6_ina260_power_ttfa.pdf)
 
 ---
 
-## 3. On-Board Console Output Log (`bench_full20_v2.log`)
+## 2. Per-WAV Performance & Speech-to-Speech Breakdown (`Level 3 @ 250 MHz`)
 
-```text
-Running benchmark on 20 WAV files | Mode 1: 100% PS (soft) | Mode 2: PS + PL (npu)
-Parameters: max_new=200, threads=4
+| Audio Query | Tokens | `Mode 1` Total (`s`) | `Mode 2` Enc / Pre / Dec (`s`) | `Mode 2` Xfer (`s`) | `Mode 2` Decode (`tok/s`) | `Mode 2` Total (`s`) | Speedup (`M1/M2`) | Piper TTS (`RTF`) | Full S2S (`M2+TTS`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `01.wav` | 86 | `391.21` | `7.70 / 1.99 / 4.49` | `0.97` | `19.15` | `14.36` | **`27.24x`** | `12.84 s` (`0.57`) | `27.20 s` |
+| `02.wav` | 98 | `413.94` | `7.32 / 2.13 / 5.89` | `0.22` | `16.65` | `15.53` | **`26.65x`** | `16.35 s` (`0.56`) | `31.88 s` |
+| `03.wav` | 64 | `265.11` | `3.88 / 1.45 / 3.28` | `0.14` | `19.51` | `8.73` | **`30.37x`** | `9.78 s` (`0.57`) | `18.51 s` |
+| `04.wav` | 69 | `338.91` | `5.37 / 1.78 / 3.61` | `0.18` | `19.10` | `10.92` | **`31.04x`** | `10.86 s` (`0.55`) | `21.78 s` |
+| `05.wav` | 63 | `258.44` | `3.80 / 1.38 / 3.22` | `0.13` | `19.58` | `8.52` | **`30.33x`** | `9.33 s` (`0.56`) | `17.85 s` |
+| `06.wav` | 134 | `409.72` | `5.96 / 1.92 / 7.15` | `0.25` | `18.74` | `15.21` | **`26.94x`** | `23.19 s` (`0.57`) | `38.40 s` |
+| `07.wav` | 67 | `428.68` | `7.36 / 2.29 / 3.37` | `0.20` | `19.91` | `13.23` | **`32.40x`** | `10.41 s` (`0.55`) | `23.64 s` |
+| `08.wav` | 76 | `395.51` | `6.61 / 2.10 / 3.94` | `0.20` | `19.31` | `12.83` | **`30.83x`** | `11.84 s` (`0.57`) | `24.67 s` |
+| `09.wav` | 75 | `329.40` | `5.09 / 1.76 / 4.36` | `0.17` | `17.21` | `11.36` | **`29.00x`** | `13.31 s` (`0.57`) | `24.67 s` |
+| `10.wav` | 96 | `401.99` | `6.32 / 2.06 / 5.23` | `0.23` | `18.34` | `13.79` | **`29.15x`** | `13.77 s` (`0.56`) | `27.56 s` |
+| **`11.wav`** | **10** | **`163.54`** | **`2.75 / 1.12 / 0.46`** | **`0.07`** | **`21.88`** | **`4.41`** | **`37.08x`** | **`1.44 s` (`0.56`)** | **`5.85 s`** |
+| `12.wav` | 59 | `451.93` | `8.22 / 2.46 / 3.33` | `0.22` | `17.71` | `14.23` | **`31.76x`** | `8.96 s` (`0.56`) | `23.19 s` |
+| `13.wav` | 25 | `256.96` | `4.21 / 1.51 / 1.20` | `0.12` | `20.90` | `7.04` | **`36.50x`** | `2.95 s` (`0.55`) | `9.99 s` |
+| `14.wav` | 97 | `548.74` | `10.00 / 2.89 / 4.95` | `0.30` | `19.58` | `18.10` | **`30.32x`** | `15.19 s` (`0.57`) | `33.29 s` |
+| `15_voiceassistant.wav` | 62 | `193.08` | `2.63 / 1.24 / 3.13` | `0.12` | `19.80` | `7.08` | **`27.27x`** | `11.19 s` (`0.57`) | `18.27 s` |
+| `16_voiceassistant.wav` | 46 | `202.98` | `3.10 / 1.44 / 2.26` | `0.11` | `20.35` | `6.89` | **`29.46x`** | `8.70 s` (`0.55`) | `15.59 s` |
+| `17_voiceassistant.wav` | 46 | `186.90` | `2.65 / 1.16 / 2.31` | `0.10` | `19.93` | `6.20` | **`30.15x`** | `7.12 s` (`0.56`) | `13.32 s` |
+| `18_alpacaaudio.wav` | 127 | `241.75` | `2.65 / 1.13 / 6.74` | `0.17` | `18.83` | `10.60` | **`22.81x`** | `21.02 s` (`0.56`) | `31.62 s` |
+| `19_alpacaaudio.wav` | 117 | `268.99` | `3.19 / 1.38 / 6.39` | `0.19` | `18.30` | `11.06` | **`24.32x`** | `19.70 s` (`0.55`) | `30.76 s` |
+| `20_alpacaaudio.wav` | 34 | `281.87` | `4.95 / 1.83 / 1.70` | `0.15` | `19.95` | `8.62` | **`32.70x`** | `4.81 s` (`0.60`) | `13.43 s` |
+| **Total / Average** | **1,451** | **`6,429.65`** | **`103.76 / 35.02 / 77.01`** | **`0.21`** | **`19.24`** | **`218.71`** | **`29.40x`** | **`11.64 s` (`0.563`)** | **`22.57 s/wav`** |
 
-[Step 1/2] Running Mode 1: 100% PS (C++ INT8 SoftBackend on ARM CPU)...
-[Mode 1: 100% PS] [1/20] 01.wav DONE in 392.45s | 86 tokens | 1.45 tok/s | total 391.62s
-[Mode 1: 100% PS] [2/20] 02.wav DONE in 414.27s | 98 tokens | 1.46 tok/s | total 413.50s
-[Mode 1: 100% PS] [3/20] 03.wav DONE in 265.30s | 64 tokens | 1.48 tok/s | total 264.80s
-[Mode 1: 100% PS] [4/20] 04.wav DONE in 339.67s | 69 tokens | 1.46 tok/s | total 339.17s
-[Mode 1: 100% PS] [5/20] 05.wav DONE in 259.13s | 63 tokens | 1.46 tok/s | total 258.66s
-[Mode 1: 100% PS] [6/20] 06.wav DONE in 410.43s | 134 tokens | 1.47 tok/s | total 409.77s
-[Mode 1: 100% PS] [7/20] 07.wav DONE in 429.51s | 67 tokens | 1.48 tok/s | total 429.02s
-[Mode 1: 100% PS] [8/20] 08.wav DONE in 396.41s | 76 tokens | 1.48 tok/s | total 395.92s
-[Mode 1: 100% PS] [9/20] 09.wav DONE in 330.06s | 75 tokens | 1.44 tok/s | total 329.59s
-[Mode 1: 100% PS] [10/20] 10.wav DONE in 402.33s | 96 tokens | 1.45 tok/s | total 401.83s
-[Mode 1: 100% PS] [11/20] 11.wav DONE in 166.33s | 10 tokens | 1.55 tok/s | total 165.87s
-[Mode 1: 100% PS] [12/20] 12.wav DONE in 452.78s | 59 tokens | 1.48 tok/s | total 452.29s
-[Mode 1: 100% PS] [13/20] 13.wav DONE in 257.69s | 25 tokens | 1.49 tok/s | total 257.23s
-[Mode 1: 100% PS] [14/20] 14.wav DONE in 548.82s | 97 tokens | 1.46 tok/s | total 548.29s
-[Mode 1: 100% PS] [15/20] 15_voiceassistant.wav DONE in 191.38s | 62 tokens | 1.42 tok/s | total 190.79s
-[Mode 1: 100% PS] [16/20] 16_voiceassistant.wav DONE in 206.74s | 46 tokens | 1.45 tok/s | total 206.27s
-[Mode 1: 100% PS] [17/20] 17_voiceassistant.wav DONE in 191.14s | 46 tokens | 1.43 tok/s | total 190.65s
-[Mode 1: 100% PS] [18/20] 18_alpacaaudio.wav DONE in 237.80s | 127 tokens | 1.39 tok/s | total 237.32s
-[Mode 1: 100% PS] [19/20] 19_alpacaaudio.wav DONE in 271.64s | 117 tokens | 1.36 tok/s | total 271.11s
-[Mode 1: 100% PS] [20/20] 20_alpacaaudio.wav DONE in 282.72s | 34 tokens | 1.46 tok/s | total 282.24s
+---
 
-[Step 2/2] Running Mode 2: PS + PL (Persistent --serve INT8 GEMM Accelerator on KR260)...
-  [Mode 2 Init] Pinned CMA weights ONCE in 2.77s (--serve)
-  [Warm-up] Pre-warming Encoder Page Cache inside --serve on 11.wav...
-  [Warm-up DONE] completed in 9.53s (excluded from Steady-State metrics)
-[Mode 2: PS + PL] [1/20] 01.wav DONE in 30.62s | 86 tokens | 4.64 tok/s | total 30.59s
-[Mode 2: PS + PL] [2/20] 02.wav DONE in 39.16s | 98 tokens | 4.67 tok/s | total 34.10s
-[Mode 2: PS + PL] [3/20] 03.wav DONE in 23.47s | 64 tokens | 4.72 tok/s | total 21.39s
-[Mode 2: PS + PL] [4/20] 04.wav DONE in 26.80s | 69 tokens | 4.68 tok/s | total 25.35s
-[Mode 2: PS + PL] [5/20] 05.wav DONE in 21.13s | 63 tokens | 4.70 tok/s | total 21.09s
-[Mode 2: PS + PL] [6/20] 06.wav DONE in 39.61s | 134 tokens | 4.82 tok/s | total 39.58s
-[Mode 2: PS + PL] [7/20] 07.wav DONE in 29.97s | 67 tokens | 4.69 tok/s | total 29.87s
-[Mode 2: PS + PL] [8/20] 08.wav DONE in 29.15s | 76 tokens | 4.74 tok/s | total 29.09s
-[Mode 2: PS + PL] [9/20] 09.wav DONE in 26.15s | 75 tokens | 4.67 tok/s | total 26.12s
-[Mode 2: PS + PL] [10/20] 10.wav DONE in 34.94s | 96 tokens | 4.66 tok/s | total 33.12s
-[Mode 2: PS + PL] [11/20] 11.wav DONE in 7.54s | 10 tokens | 5.05 tok/s | total 7.52s
-[Mode 2: PS + PL] [12/20] 12.wav DONE in 28.71s | 59 tokens | 4.69 tok/s | total 28.67s
-[Mode 2: PS + PL] [13/20] 13.wav DONE in 13.82s | 25 tokens | 4.80 tok/s | total 13.79s
-[Mode 2: PS + PL] [14/20] 14.wav DONE in 40.47s | 97 tokens | 4.63 tok/s | total 40.40s
-[Mode 2: PS + PL] [15/20] 15_voiceassistant.wav DONE in 18.46s | 62 tokens | 4.68 tok/s | total 18.44s
-[Mode 2: PS + PL] [16/20] 16_voiceassistant.wav DONE in 15.47s | 46 tokens | 4.93 tok/s | total 15.44s
-[Mode 2: PS + PL] [17/20] 17_voiceassistant.wav DONE in 15.13s | 46 tokens | 4.79 tok/s | total 15.12s
-[Mode 2: PS + PL] [18/20] 18_alpacaaudio.wav DONE in 32.60s | 127 tokens | 4.63 tok/s | total 32.57s
-[Mode 2: PS + PL] [19/20] 19_alpacaaudio.wav DONE in 31.86s | 117 tokens | 4.61 tok/s | total 31.84s
-[Mode 2: PS + PL] [20/20] 20_alpacaaudio.wav DONE in 16.66s | 34 tokens | 4.69 tok/s | total 16.64s
+## 3. IEEE Board-Level Power (`TI INA260`), Die Thermal (`ZynqMP AMS`) & Streaming S2S `TTFA` Evaluation
 
-[Step 3/3] Synthesizing Mode 2 answers to WAV (TTS=auto)...
-  [TTS Init] Loaded Piper ONNX (en_US-lessac-medium.onnx) ONCE in 3.74s (Cold-Start, persistent --json-input)
-  [TTS 1/20] 01_pl_answer.wav (piper | 13.28s | audio 23.53s | RTF 0.56 | 1013.6 KB)
-  [TTS 2/20] 02_pl_answer.wav (piper | 16.95s | audio 30.37s | RTF 0.56 | 1307.8 KB)
-  [TTS 3/20] 03_pl_answer.wav (piper | 9.48s | audio 16.59s | RTF 0.57 | 714.4 KB)
-  [TTS 4/20] 04_pl_answer.wav (piper | 10.98s | audio 19.99s | RTF 0.55 | 861.0 KB)
-  [TTS 5/20] 05_pl_answer.wav (piper | 9.44s | audio 16.46s | RTF 0.57 | 708.9 KB)
-  [TTS 6/20] 06_pl_answer.wav (piper | 23.40s | audio 40.47s | RTF 0.58 | 1743.1 KB)
-  [TTS 7/20] 07_pl_answer.wav (piper | 10.59s | audio 19.32s | RTF 0.55 | 832.2 KB)
-  [TTS 8/20] 08_pl_answer.wav (piper | 12.25s | audio 21.79s | RTF 0.56 | 938.5 KB)
-  [TTS 9/20] 09_pl_answer.wav (piper | 13.32s | audio 23.02s | RTF 0.58 | 991.4 KB)
-  [TTS 10/20] 10_pl_answer.wav (piper | 14.05s | audio 25.17s | RTF 0.56 | 1084.1 KB)
-  [TTS 11/20] 11_pl_answer.wav (piper | 1.35s | audio 2.48s | RTF 0.55 | 106.7 KB)
-  [TTS 12/20] 12_pl_answer.wav (piper | 9.07s | audio 16.20s | RTF 0.56 | 697.9 KB)
-  [TTS 13/20] 13_pl_answer.wav (piper | 3.07s | audio 5.49s | RTF 0.56 | 236.7 KB)
-  [TTS 14/20] 14_pl_answer.wav (piper | 15.29s | audio 27.35s | RTF 0.56 | 1178.0 KB)
-  [TTS 15/20] 15_voiceassistant_pl_answer.wav (piper | 11.27s | audio 19.86s | RTF 0.57 | 855.4 KB)
-  [TTS 16/20] 16_voiceassistant_pl_answer.wav (piper | 8.81s | audio 15.73s | RTF 0.56 | 677.4 KB)
-  [TTS 17/20] 17_voiceassistant_pl_answer.wav (piper | 7.15s | audio 13.00s | RTF 0.55 | 559.9 KB)
-  [TTS 18/20] 18_alpacaaudio_pl_answer.wav (piper | 21.27s | audio 38.54s | RTF 0.55 | 1659.7 KB)
-  [TTS 19/20] 19_alpacaaudio_pl_answer.wav (piper | 19.81s | audio 35.59s | RTF 0.56 | 1532.7 KB)
-  [TTS 20/20] 20_alpacaaudio_pl_answer.wav (piper | 4.63s | audio 8.16s | RTF 0.57 | 351.7 KB)
+Using [`benchmark_ieee_power_ttfa.py`](../../kr260_runtime/scripts/benchmark_ieee_power_ttfa.py) and [`measure_power_ina260.py`](../../kr260_runtime/scripts/measure_power_ina260.py), we directly measured **5V SOM board-level power** via the on-board **Texas Instruments `INA260`** PMBus sensor (`/dev/i2c-1 @ 0x40`, `MfgID = 0x5449`, `DieID = 0x2270`, sampled at `10 Hz` over `1,100 s` = `11,002` samples) alongside **ZynqMP `AMS` PS/PL die temperatures** and **Streaming Speech-to-Speech Time-to-First-Audio (`TTFA`)** across all 20 WAVs (100% Bit-True across every run).
 
-==========================================================================================================================================================
-BENCHMARK & DEVIATION COMPARISON TABLE: MODE 1 (100% PS) vs MODE 2 (PS + PL)
-==========================================================================================================================================================
-WAV                    | M1 Load M2 Load | M2 Xfer |  M1 Proc M2 Proc |    M1 Enc/Pre/Dec |    M2 Enc/Pre/Dec | M1 Tok/s M2 Tok/s |   M1 Tot  M2 Tot | Speedup | WordSim    WER
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-01.wav                 |   0.33s   2.77s |   0.44s |  391.62s  30.15s |  231.8/100.2/59.4 |      9.1/2.8/18.5 |     1.45     4.64 |  391.62s  30.59s |  12.80x |  100.0%   0.0%
-02.wav                 |   0.13s   0.00s |   0.49s |  413.50s  33.61s |  243.7/102.7/66.9 |      9.9/3.0/21.0 |     1.46     4.67 |  413.50s  34.10s |  12.13x |  100.0%   0.0%
-03.wav                 |   0.14s   0.00s |   0.31s |  264.80s  21.08s |   151.8/69.6/43.3 |      5.7/2.0/13.6 |     1.48     4.72 |  264.80s  21.39s |  12.38x |  100.0%   0.0%
-04.wav                 |   0.13s   0.00s |   0.40s |  339.17s  24.95s |   203.8/88.0/47.2 |      8.0/2.5/14.7 |     1.46     4.68 |  339.17s  25.35s |  13.38x |  100.0%   0.0%
-05.wav                 |   0.13s   0.00s |   0.31s |  258.66s  20.78s |   147.6/68.0/43.0 |      5.6/2.0/13.4 |     1.46     4.70 |  258.66s  21.09s |  12.26x |  100.0%   0.0%
-06.wav                 |   0.13s   0.00s |   0.51s |  409.77s  39.07s |   223.7/94.8/91.0 |      8.9/2.7/27.8 |     1.47     4.82 |  409.77s  39.58s |  10.35x |  100.0%   0.0%
-07.wav                 |   0.13s   0.00s |   1.46s |  429.02s  28.41s |  271.5/112.2/45.2 |     12.1/3.3/14.3 |     1.48     4.69 |  429.02s  29.87s |  14.36x |  100.0%   0.0%
-08.wav                 |   0.13s   0.00s |   0.44s |  395.92s  28.65s |  242.8/101.7/51.2 |      9.9/3.0/16.0 |     1.48     4.74 |  395.92s  29.09s |  13.61x |  100.0%   0.0%
-09.wav                 |   0.13s   0.00s |   0.38s |  329.59s  25.74s |   192.8/84.7/52.0 |      7.5/2.5/16.1 |     1.44     4.67 |  329.59s  26.12s |  12.62x |  100.0%   0.0%
-10.wav                 |   0.13s   0.00s |   0.47s |  401.83s  32.65s |   236.3/99.3/66.0 |      9.4/2.9/20.6 |     1.45     4.66 |  401.83s  33.12s |  12.13x |  100.0%   0.0%
-11.wav                 |   0.13s   0.00s |   0.17s |  165.87s   7.35s |    105.2/54.1/6.5 |       3.9/1.6/2.0 |     1.55     5.05 |  165.87s   7.52s |  22.06x |  100.0%   0.0%
-12.wav                 |   0.13s   0.00s |   0.51s |  452.29s  28.16s |  293.3/118.9/39.9 |     12.3/3.6/12.6 |     1.48     4.69 |  452.29s  28.67s |  15.78x |  100.0%   0.0%
-13.wav                 |   0.13s   0.00s |   0.29s |  257.23s  13.50s |   165.9/74.5/16.7 |       6.3/2.2/5.2 |     1.49     4.80 |  257.23s  13.79s |  18.65x |  100.0%   0.0%
-14.wav                 |   0.13s   0.00s |   0.66s |  548.29s  39.74s |  344.4/137.3/66.3 |     15.2/4.0/20.9 |     1.46     4.63 |  548.29s  40.40s |  13.57x |  100.0%   0.0%
-15_voiceassistant.wav  |   0.15s   0.00s |   0.22s |  190.79s  18.22s |    95.5/51.6/43.5 |      3.6/1.5/13.2 |     1.42     4.68 |  190.79s  18.44s |  10.35x |  100.0%   0.0%
-16_voiceassistant.wav  |   0.13s   0.00s |   0.24s |  206.27s  15.20s |   116.2/58.2/31.7 |       4.4/1.7/9.3 |     1.45     4.93 |  206.27s  15.44s |  13.36x |  100.0%   0.0%
-17_voiceassistant.wav  |   0.13s   0.00s |   0.22s |  190.65s  14.90s |   105.2/53.2/32.1 |       3.8/1.6/9.6 |     1.43     4.79 |  190.65s  15.12s |  12.61x |  100.0%   0.0%
-18_alpacaaudio.wav     |   0.13s   0.00s |   0.32s |  237.32s  32.25s |    95.2/50.4/91.6 |      3.6/1.4/27.4 |     1.39     4.63 |  237.32s  32.57s |   7.29x |  100.0%   0.0%
-19_alpacaaudio.wav     |   0.13s   0.00s |   0.33s |  271.11s  31.51s |   124.5/60.8/85.8 |      4.6/1.8/25.4 |     1.36     4.61 |  271.11s  31.84s |   8.51x |  100.0%   0.0%
-20_alpacaaudio.wav     |   0.13s   0.00s |   0.32s |  282.24s  16.32s |   178.9/79.9/23.3 |       7.0/2.3/7.2 |     1.46     4.69 |  282.24s  16.64s |  16.96x |  100.0%   0.0%
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+### 3.1 Measured 5V SOM Power & ZynqMP Die Thermal Profile (`Level 3 @ 250 MHz`)
 
-SUMMARY METRICS:
-  Total WAV files processed       : 20
-  Mode 2 Cold-Start CMA Init (1x) : 2.77 s (--serve, pinned once)
-  Mode 2 Cold-Start Warm-up (1x)  : 9.53 s (excluded from Steady-State)
-  Mode 1 (100% PS) Total Time     : 6435.94 s (Avg 321.80 s/wav)
-  Mode 2 (PS + PL) Total Time     : 510.73 s (Avg 25.54 s/wav)
-  Overall End-to-End Speedup      : 12.60x faster (PS+PL vs 100% PS)
-  Avg Decode Speed (Mode 1 vs 2)  : 1.46 tok/s vs 4.72 tok/s
-  Speculative Decoding (k=8 )     : accepted 10/56 drafted (17.9%)
-  Avg Mode 2 Data Transfer Time   : 0.42 s/wav
-  Avg Answer Word Similarity      : 100.00%
-  Avg Answer Char Similarity      : 100.00%
-  Avg Word Error Rate (WER)       : 0.00%
-  TTS Cold-Start Init (1-time)    : 3.74 s (Piper persistent --json-input)
-  Avg TTS Steady-State Time (PS)  : 11.77 s/wav (Avg Audio 20.96 s | RTF 0.562)
-  Avg Full S2S Latency (M2 + TTS) : 37.31 s/wav
-```
+> **Raw Time-Series Transparency Note:** On `15/20` WAVs in Phase B, `wall_s - infer_s` is only `0.01–0.07 s`. On `3/20` WAVs (`03.wav`, `08.wav`, `10.wav`), background OS I/O latency inserted `74.33 s` total idle padding (`4.03 W`) after Decode finished normally (`19.52–19.78 tok/s`). Both **active-filtered** and **raw integrated** values are reported below.
+
+| Operating Phase (`Level 3 @ 250 MHz`) | Active-Filtered Power | Raw Integrated Power | Dynamic ΔP (vs. Idle) | Peak Power | Max `PS` / `PL` Die Temp | Technical Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Idle Baseline** (`10.0 s`, PL loaded) | **`3.907 W`** *(±0.030 W)* | `3.907 W` | `0.000 W` | `4.17 W` | `33.01°C` / `30.34°C` | SOM 5V rail (`5.03 V / 0.78 A`) |
+| **Vivado Post-Route On-Chip** *(reference)* | *`4.328 W`* *(XCK26 die only)* | — | — | — | *Est. `Tj = 35.0°C`* | Chip-only efficiency: `4.45 tok/J` |
+| **Mode 2 — Audio Encoder** (`113.3 s`) | **`5.184 W`** *(±0.367 W)* | `5.184 W` | **`+1.277 W`** | `6.43 W` | `35.27°C` / `32.19°C` | `16×16` OS GEMM + PL Attn + NEON |
+| **Mode 2 — LLM Prefill** (`34.4 s`) | **`5.194 W`** *(±0.230 W)* | `5.194 W` | **`+1.288 W`** | `6.09 W` | `34.88°C` / `32.06°C` | `16×16` OS GEMM (`b_striped=1`) |
+| **Mode 2 — LLM Decode** (`64-MAC GEMV 4×HP`) | **`6.32 W`** *(15 clean WAVs)*<br>**`6.51 W`** *(samples `>= 4.8 W`)* | `5.208 W` *(incl. 74.3 s idle)* | **`+2.42 to +2.60 W`** | **`7.07 W`** | `35.53°C` / `32.10°C` | Highest draw due to `4×HP` DDR4 saturation (`~13.3 GB/s`) + 4×A53 |
+| **Mode 2 — Full 20-WAV Average (`19.23 tok/s`)** | **`5.58 W`** (`63.17 J/wav`, `1,263.4 J` total) | `5.197 W` (`78.91 J/wav`, `1,578.3 J`) | **`+1.677 W`** | `7.07 W` | `35.53°C` / `32.19°C` | Clean 15-WAV subset: `5.56 W`, `62.73 J/wav` |
+| **Streaming S2S (`Pinned 2T+2T`, `695.8 s`)** | **`4.951 W`** (`172.3 J/wav`, `3,446.5 J` total) | `4.951 W` | **`+1.044 W`** | **`7.46 W`** | **`36.04°C` / `32.20°C`** | Peak `7.46 W` when PL Decode and Piper TTS overlap |
+
+* **Measured Board-Level Energy Efficiency (Decode @ `19.23 tok/s`):**
+  * **Full 5V SOM (`6.32–6.51 W`, incl. DDR4 + PMIC + Linux):** **`2.95–3.04 tok/s/W`** (**`329–339 mJ/token`**). The `~2.0 W` delta above Vivado's `4.328 W` die-only estimate matches DDR4-2133 active read power at `~13.3 GB/s` plus PMIC conversion losses.
+  * **Incremental Dynamic Power (`ΔP = +2.42 to +2.60 W` above Idle):** **`7.39–7.96 tok/s/W`** (**`126–135 mJ/token`**).
+* **Thermal Validation:** Measured `ZynqMP AMS` die temperatures peaked at **`36.04°C` (PS)** and **`32.20°C` (PL)** over `18.3` minutes of continuous load — closely matching Vivado's `Tj = 35.0°C` prediction (`ΔT` under load only `+2–3°C`).
+
+### 3.2 Streaming Speech-to-Speech (`TTFA`) Scheduling Ablation (`Sequential` vs. `Unpinned 4T+2T` vs. `Pinned 2T+2T`)
+
+Streaming S2S overlaps PL LLM sentence generation (`--stream-text`) with PS Piper TTS synthesis (`--json-input`) so audio playback begins immediately after the first sentence boundary instead of waiting for the entire response.
+
+| S2S Execution Mode (20 WAVs, 100% Bit-True) | Avg `TTFT` | **Avg `TTFA` (All 20 WAVs)** | **`TTFA` Multi-Sentence (`17/20`)** | **`TTFA` Long `>= 90` tok (`6/20`)** | Total Wall / WAV | Concurrent Decode | TTS `RTF` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Sequential Baseline (`4T LLM → 4T Piper`)** | `7.0 s` | `22.57 s` *(baseline)* | `24.84 s` *(baseline)* | `32.25 s` *(baseline)* | **`22.57 s`** | **`19.43 tok/s`** | **`0.563`** |
+| **Streaming Unpinned (`4T LLM + 2T Piper`)** | **`7.09 s`** | **`14.82 s` (`-34.3%`, `1.52x`)** | **`15.35 s` (`-38.2%`, `1.62x`)** | **`15.43 s` (`-52.2%`, `2.09x`)** | `33.56 s` | `4.95 tok/s` *(min `2.67`)* | `1.109` |
+| **Streaming Pinned (`2T LLM + 2T Piper`)** | `8.59 s` | **`16.57 s` (`-26.6%`, `1.36x`)** | **`16.98 s` (`-31.6%`, `1.46x`)** | **`16.84 s` (`-47.8%`, `1.92x`)** | `34.84 s` | **`10.57 tok/s`** *(min `6.88`)* | `1.186` |
+
+* **Latency vs. Throughput Tradeoff on Quad-Core Cortex-A53:**
+  1. **Substantial `TTFA` Reduction on Multi-Sentence Responses:** Streaming cuts average `TTFA` by **`26.6%–34.3%`** overall and by **`47.8%–52.2%` (`1.92x–2.09x`)** on long answers (`>= 90` tokens) — reaching **`-71.7%` (`3.53x`)** on `06.wav` (`38.40 s → 10.89 s` Unpinned / `12.60 s` Pinned) and **`-61%` to `-64%`** on `18_alpacaaudio.wav` (`31.62 s → 11.42 s / 12.31 s`). On 3 single-sentence responses (`11`, `13`, `20.wav`), Sequential is faster since there is no second sentence to overlap.
+  2. **Effect of CPU Core Pinning (`--pin-cores`):** Pinning `LLM` to cores `0,1` and `Piper` to cores `2,3` eliminates OpenMP/thread-pool contention and more than doubles concurrent decode throughput (**`4.95 → 10.57 tok/s`**, min `2.67 → 6.88 tok/s`), at a `+1.50 s` `TTFT` trade-off (`7.09 → 8.59 s`) during Audio Encoder execution.
+  3. **DDR4 & L2 Cache Contention:** Because the PL `4×HP` GEMV64 engine saturates `DDR4-2133` (`~13.3 GB/s`), running Piper ONNX concurrently increases `TTS RTF` from `0.563` to `1.109–1.186`. Consequently, the runtime exposes two well-defined operating modes: **Interactive Streaming Mode** (minimum `TTFA`, `-34%` to `-72%`) and **Batch Sequential Mode** (minimum total latency `22.57 s/wav` and lowest total energy).
 
 ---
 
 ## 4. Per-WAV Qualitative Q&A Verification (`Mode 1: 100% PS` vs. `Mode 2: PS + PL`)
+
+Across all four hardware milestones (`PL v6`, `Level 1`, `Level 2`, and `Level 3 @ 250 MHz`), `Mode 2 (PS + PL)` reproduces **`1,451 / 1,451` tokens identically (`100.00%` WordSim, `100.00%` CharSim, `0.00%` WER)** against `Mode 1 (100% PS)`:
 
 ```text
 ================================================================================

@@ -14,8 +14,10 @@ Output directory:
   result_evaluation/figures/
 """
 
+import csv
 import json
 import os
+import statistics
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -45,14 +47,16 @@ plt.rcParams.update({
 
 RESULT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ROOT_DIR = os.path.abspath(os.path.join(RESULT_DIR, ".."))
-PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "bench_full20_v2", "pspl_compare_report.json")
+PSPL_JSON = os.path.join(ROOT_DIR, "PL", "Update_ver", "v3_result", "bench_full20_v3", "pspl_compare_report.json")
 if not os.path.isfile(PSPL_JSON):
-    PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "ps_pl_compare", "pspl_compare_report.json")
+    PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "bench_full20_v2", "pspl_compare_report.json")
 if not os.path.isfile(PSPL_JSON):
     PSPL_JSON = os.path.join(RESULT_DIR, "compare_result", "int8_ps_pl_compare", "pspl_compare_report.json")
 FP32_JSON = os.path.join(RESULT_DIR, "compare_result", "fp32_vs_kr260_int8_report.json")
 GEMM_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "report_all.json")
 QUIZ_JSON = os.path.join(ROOT_DIR, "Notebook", "qint8_report_quality_colab", "quiz_report.json")
+IEEE_FINAL_DIR = os.path.join(ROOT_DIR, "kr260", "tools", "ieee_power_ttfa_v3_final")
+IEEE_UNPIN_DIR = os.path.join(ROOT_DIR, "kr260", "tools", "ieee_power_ttfa_v3")
 OUT_DIR = os.path.join(os.path.dirname(__file__), "figures")
 
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -92,7 +96,7 @@ def plot_fig1_e2e_speedup(pspl_data):
         color="#4C72B0", edgecolor="black", linewidth=0.6
     )
     rects2 = ax1.bar(
-        x + width / 2, m2_tot, width, label="Mode 2: PS + PL (KR260 16x16 INT8 GEMM @ 200 MHz)",
+        x + width / 2, m2_tot, width, label="Mode 2: PS + PL (KR260 Level 3 Dual-Engine @ 250 MHz)",
         color="#DD8452", edgecolor="black", linewidth=0.6
     )
 
@@ -136,7 +140,7 @@ def plot_fig1_e2e_speedup(pspl_data):
     ax2.set_xlabel("Audio Prompt ID (01-14: Original | 15-17: VoiceAssistant-400K OOD | 18-20: Alpaca-Audio OOD)")
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, rotation=20, ha="right")
-    ax2.set_ylim(0, max(speedups) * 1.25)
+    ax2.set_ylim(0, max(speedups) * 1.35)
     ax2.legend(loc="upper right", framealpha=0.95)
 
     fig.tight_layout()
@@ -239,7 +243,7 @@ def plot_fig2_phase_and_runtime_breakdown(pspl_data):
     ax3.set_xticks(x3)
     ax3.set_xticklabels(cats)
     ax3.set_ylabel("Speedup Factor (x)")
-    ax3.set_ylim(0, 37)
+    ax3.set_ylim(0, max(max(orig_sp), max(ood_sp)) * 1.18)
     ax3.set_title("(c) In-Domain vs. OOD Speedup Consistency")
     ax3.legend(loc="upper right", fontsize=8)
 
@@ -346,10 +350,11 @@ def plot_fig3_fp32_vs_kr260_accuracy(fp32_data, quiz_data):
 
 
 def plot_fig4_roofline_and_gemm_gops(gemm_data):
-    """Figure 4: Measured GOPS Across Model GEMM Shapes & Roofline Model of KR260 16x16 Accelerator."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.0), gridspec_kw={"width_ratios": [1.25, 1.05]})
+    """Figure 4: Measured 250 MHz Level 3 GOPS Across Model GEMM Shapes & Dual-Engine Roofline."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.1), gridspec_kw={"width_ratios": [1.28, 1.05]})
 
-    # Representative GEMM layers from report_all.json & bench.log
+    # Representative GEMM layers measured directly on KR260 Level 3 @ 250 MHz (report_all.json, 41/41 Bit-True)
+    # Plus Level 3 64-MAC Streaming GEMV (4xHP, ~13.3 GB/s DDR4 -> ~26.6 GOPS) for M=1 Decode
     layer_names = [
         "Enc Conv1\n(48x384x1280)",
         "Enc Conv2\n(48x3840x1280)",
@@ -357,102 +362,114 @@ def plot_fig4_roofline_and_gemm_gops(gemm_data):
         "Enc OutProj\n(48x1280x1280)",
         "Enc FFN FC1\n(48x1280x5120)",
         "Enc FFN FC2\n(48x5120x1280)",
-        "Enc Full FFN\n(1500x1280x5120)",
-        "Audio Proj\n(48x1280x896)",
+        "Audio Proj\n(56x1280x896)",
         "LLM Prefill QKV\n(48x896x1152)",
-        "LLM Prefill FFN\n(48x896x9728)",
-        "LLM Decode FFN\n(M=1x896x9728)",
-        "LLM Decode Head\n(M=1x896x156032)"
+        "LLM Prefill Down\n(48x4864x896)",
+        "LLM Prefill Head\n(48x896x156032)",
+        "Decode M=1 (16x16)\n(1x896x156032)",
+        "Decode M=1 (GEMV64)\n(4xHP @ 13.3 GB/s)"
     ]
     gops_vals = [
-        94.49,
-        100.80,
-        100.67,
-        96.25,
-        101.02,
-        100.83,
-        101.29,
-        94.82,
-        95.14,
-        100.41,
-        2.32,
-        2.38
+        117.26,
+        125.87,
+        125.60,
+        123.92,
+        126.03,
+        126.16,
+        108.31,
+        122.32,
+        125.82,
+        120.44,
+        5.87,
+        26.60
     ]
-    colors = ["#4C72B0"] * 8 + ["#55A868"] * 2 + ["#C44E52"] * 2
+    colors = ["#4C72B0"] * 7 + ["#55A868"] * 3 + ["#C44E52", "#2E7D32"]
 
     y = np.arange(len(layer_names))
     bars = ax1.barh(y, gops_vals, color=colors, edgecolor="black", linewidth=0.6, height=0.68)
-    ax1.axvline(102.4, color="#8c3b0c", linestyle="--", linewidth=1.8, label="Theoretical Peak @ 200 MHz: 102.4 GOPS")
+    ax1.axvline(128.0, color="#8c3b0c", linestyle="--", linewidth=1.8, label="16x16 Theoretical Peak @ 250 MHz: 128.0 GOPS")
 
-    for b, g in zip(bars, gops_vals):
-        eff = 100.0 * g / 102.4
-        ax1.text(g + 1.5, b.get_y() + b.get_height() / 2, f"{g:.2f} GOPS ({eff:.1f}%)",
-                 va="center", fontsize=8, fontweight="bold")
+    for i, (b, g) in enumerate(zip(bars, gops_vals)):
+        if i == 11:
+            lbl = f"{g:.1f} GOPS (83.1% GEMV64)"
+        else:
+            eff = 100.0 * g / 128.0
+            lbl = f"{g:.2f} GOPS ({eff:.1f}%)"
+        ax1.text(g + 1.6, b.get_y() + b.get_height() / 2, lbl,
+                 va="center", fontsize=7.8, fontweight="bold")
 
     ax1.set_yticks(y)
-    ax1.set_yticklabels(layer_names, fontsize=8)
+    ax1.set_yticklabels(layer_names, fontsize=7.9)
     ax1.invert_yaxis()
-    ax1.set_xlim(0, 142)
-    ax1.set_xlabel("Measured Hardware Throughput (GOPS)")
-    ax1.set_title("(a) Measured KR260 PL Throughput Across Model GEMM Layers")
-    ax1.legend(loc="lower right", fontsize=8.5)
+    ax1.set_xlim(0, 178)
+    ax1.set_xlabel("Measured Hardware Throughput (GOPS @ 250 MHz)")
+    ax1.set_title("(a) Measured KR260 Level 3 PL Throughput Across Model Layers")
+    ax1.legend(loc="lower right", fontsize=8.0)
 
-    # Panel B: Roofline Model (Log-Log Plot)
+    # Panel B: Roofline Model (Log-Log Plot — PL v6 @ 200 MHz vs Level 3 Dual-Engine @ 250 MHz)
     ax2_oi = np.logspace(-0.5, 3.2, 300)
-    peak_gops = 102.4          # 16x16x2 ops/cycle @ 200 MHz
-    ddr_bw_gbs = 2.45          # Measured sustained AXI4 128-bit DMA bandwidth (~2.45 GB/s)
-    m1_ceil_gops = 6.4         # M=1 single-row ceiling on 16x16 OS array (1/16 * 102.4 GOPS)
+    peak_gops_v6 = 102.4       # PL v6: 16x16x2 ops/cycle @ 200 MHz
+    ddr_bw_v6 = 2.45           # PL v6: 1x 128-bit HPC sustained (~2.45 GB/s)
+    m1_ceil_v6 = 6.4           # PL v6: M=1 single-row ceiling on 16x16 OS array
 
-    roof_full = np.minimum(peak_gops, ddr_bw_gbs * ax2_oi)
-    roof_m1 = np.minimum(m1_ceil_gops, ddr_bw_gbs * ax2_oi)
+    peak_gops_l3 = 128.0       # Level 3: 16x16x2 ops/cycle @ 250 MHz
+    ddr_bw_l3 = 13.3           # Level 3: 4x 128-bit HP0..HP3 sustained DDR4-2133 (~13.3 GB/s)
 
-    ax2.loglog(ax2_oi, roof_full, color="#1f3b6d", linewidth=2.2, label="16x16 Systolic Roofline (102.4 GOPS Peak, 2.45 GB/s AXI)")
-    ax2.loglog(ax2_oi, roof_m1, color="#C44E52", linestyle="--", linewidth=1.6, label="M=1 Single-Row Array Ceiling (6.4 GOPS = 1/16 Peak)")
+    roof_v6 = np.minimum(peak_gops_v6, ddr_bw_v6 * ax2_oi)
+    roof_l3 = np.minimum(peak_gops_l3, ddr_bw_l3 * ax2_oi)
+    roof_m1 = np.minimum(m1_ceil_v6, ddr_bw_v6 * ax2_oi)
 
-    # Plot operating points
-    # Operational Intensity OI = (2*M*N*K) / (M*K + K*N + 4*M*N)
+    ax2.loglog(ax2_oi, roof_l3, color="#2E7D32", linewidth=2.3, label="Level 3 Dual-Engine @ 250 MHz (128 GOPS Peak, 13.3 GB/s 4xHP)")
+    ax2.loglog(ax2_oi, roof_v6, color="#1f3b6d", linewidth=1.8, linestyle="-.", label="PL v6 Baseline @ 200 MHz (102.4 GOPS Peak, 2.45 GB/s 1xHPC)")
+    ax2.loglog(ax2_oi, roof_m1, color="#C44E52", linestyle="--", linewidth=1.4, label="PL v6 M=1 Single-Row Ceiling (6.4 GOPS)")
+
+    # Plot verified measured operating points
+    oi_decode = (2.0 * 1 * 896 * 9728) / (1 * 896 + 896 * 9728 + 1 * 9728)
+    oi_enc_fc2 = (2.0 * 48 * 5120 * 1280) / (48 * 5120 + 5120 * 1280 + 48 * 1280)
+    oi_pre_down = (2.0 * 48 * 4864 * 896) / (48 * 4864 + 4864 * 896 + 48 * 896)
     pts = [
-        ("Enc Full FFN\n(101.3 GOPS)", (2.0 * 1500 * 1280 * 5120) / (1500 * 1280 + 1280 * 5120 + 4 * 1500 * 5120), 101.29, "#4C72B0", "o"),
-        ("Enc QKV/Conv2\n(100.8 GOPS)", (2.0 * 48 * 1280 * 3840) / (48 * 1280 + 1280 * 3840 + 4 * 48 * 3840), 100.80, "#55A868", "s"),
-        ("LLM Prefill FFN\n(100.4 GOPS)", (2.0 * 48 * 896 * 9728) / (48 * 896 + 896 * 9728 + 4 * 48 * 9728), 100.41, "#DD8452", "^"),
-        ("LLM Decode (M=1)\n(2.38 GOPS)", (2.0 * 1 * 896 * 9728) / (1 * 896 + 896 * 9728 + 4 * 1 * 9728), 2.38, "#C44E52", "D"),
+        ("Enc FFN FC2 L3\n(126.2 GOPS)", oi_enc_fc2, 126.16, "#4C72B0", "o"),
+        ("LLM Prefill L3\n(125.8 GOPS)", oi_pre_down, 125.82, "#DD8452", "^"),
+        ("Decode M=1 v6\n(2.38 GOPS)", (2.0 * 1 * 896 * 9728) / (1 * 896 + 896 * 9728 + 4 * 1 * 9728), 2.38, "#C44E52", "D"),
+        ("Decode M=1 L3 GEMV64\n(~26.6 GOPS | 13.3 GB/s)", oi_decode, 26.6, "#2E7D32", "*"),
     ]
     for lbl, oi, g, col, mk in pts:
-        ax2.scatter([oi], [g], color=col, s=75, marker=mk, zorder=5, edgecolors="black", linewidth=0.8)
-        offset = (-18, -32) if "101.3" in lbl else ((8, 12) if "100.8" in lbl else ((-90, -24) if "100.4" in lbl else (10, -5)))
+        ms = 120 if mk == "*" else 72
+        ax2.scatter([oi], [g], color=col, s=ms, marker=mk, zorder=5, edgecolors="black", linewidth=0.8)
+        offset = (18, -36) if "126.2" in lbl else ((-88, 18) if "125.8" in lbl else ((12, -8) if "2.38" in lbl else (-28, 22)))
         ax2.annotate(lbl, xy=(oi, g), xytext=offset, textcoords="offset points",
-                     fontsize=7.8, fontweight="bold",
+                     fontsize=7.6, fontweight="bold",
                      arrowprops=dict(arrowstyle="->", color=col, lw=0.9))
 
     ax2.set_xlabel("Operational Intensity (INT8 OPs / Byte Transferred)")
     ax2.set_ylabel("Attainable Throughput (GOPS, log scale)")
-    ax2.set_ylim(0.8, 250)
+    ax2.set_ylim(0.8, 340)
     ax2.set_xlim(0.4, 1500)
-    ax2.set_title("(b) Roofline Analysis of KR260 INT8 GEMM Accelerator")
-    ax2.legend(loc="lower right", fontsize=7.8)
+    ax2.set_title("(b) Roofline Evolution: PL v6 (200 MHz) -> Level 3 (250 MHz)")
+    ax2.legend(loc="lower right", fontsize=7.4)
 
     fig.tight_layout()
     save_fig(fig, "fig4_roofline_and_gemm_gops")
 
 
 def plot_fig5_fpga_resource_and_power():
-    """Figure 5: Xilinx Kria KR260 (XCK26) FPGA Resource Utilization & On-Chip Power Breakdown."""
+    """Figure 5: Xilinx Kria KR260 (XCK26) Level 3 FPGA Resource Utilization & On-Chip Power Breakdown."""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.5), gridspec_kw={"width_ratios": [1.2, 1.0]})
 
-    # Panel A: FPGA Resource Utilization (from gemm_system_wrapper_utilization_placed.rpt)
+    # Panel A: FPGA Resource Utilization (from Level 3 impl_1/gemm_system_wrapper_utilization_placed.rpt)
     res_names = [
-        "CLB LUTs\n(22,693 / 117,120)",
-        "CLB Flip-Flops\n(34,532 / 234,240)",
-        "Block RAM (36Kb)\n(95.5 / 144)",
-        "UltraRAM (288Kb)\n(8 / 64)",
-        "DSP48E2 Slices\n(320 / 1,248)"
+        "CLB LUTs\n(34,721 / 117,120)",
+        "CLB Flip-Flops\n(52,953 / 234,240)",
+        "Block RAM (36Kb)\n(104.5 / 144)",
+        "UltraRAM (288Kb)\n(20 / 64)",
+        "DSP48E2 Slices\n(385 / 1,248)"
     ]
-    used_pct = [19.38, 14.74, 66.32, 12.50, 25.64]
+    used_pct = [29.65, 22.61, 72.57, 31.25, 30.85]
     avail_pct = [100.0 - u for u in used_pct]
 
     x = np.arange(len(res_names))
     w = 0.52
-    b_used = ax1.bar(x, used_pct, w, label="Used by 16x16 INT8 GEMM System", color="#4C72B0", edgecolor="black", linewidth=0.6)
+    b_used = ax1.bar(x, used_pct, w, label="Used by Level 3 Dual-Engine (16x16 GEMM + 64-MAC GEMV)", color="#4C72B0", edgecolor="black", linewidth=0.6)
     ax1.bar(x, avail_pct, w, bottom=used_pct, label="Available Headroom on XCK26", color="#E2E8F0", edgecolor="black", linewidth=0.6)
 
     for b, u in zip(b_used, used_pct):
@@ -460,18 +477,19 @@ def plot_fig5_fpga_resource_and_power():
                      xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
 
     ax1.set_xticks(x)
-    ax1.set_xticklabels(res_names, fontsize=8.2)
-    ax1.set_ylim(0, 112)
+    ax1.set_xticklabels(res_names, fontsize=7.6)
+    ax1.set_ylim(0, 114)
     ax1.set_ylabel("FPGA Resource Utilization (%)")
-    ax1.set_title("(a) Xilinx Kria KR260 (XCK26) Post-Place & Route Utilization")
-    ax1.legend(loc="upper right", fontsize=8.5)
+    ax1.set_title("(a) KR260 (XCK26) Level 3 Post-Route Utilization @ 250 MHz")
+    ax1.legend(loc="upper right", fontsize=8.0)
 
-    # Panel B: On-Chip Power Breakdown (3.652 W Total @ 200 MHz, WNS = +0.361 ns)
-    pwr_vals = [2.567, 0.777, 0.307]
+    # Panel B: On-Chip Power Breakdown (Level 3: 4.328 W Total @ 250 MHz, WNS = +0.003 ns)
+    # Verified from gemm_system_wrapper_power_routed.rpt: PS8=2.442 W, PL Dynamic=1.573 W, PL Static=0.313 W
+    pwr_vals = [2.442, 1.573, 0.313]
     pwr_labels = [
-        "PS Quad-Core ARM A53 + DDR\n(2.567 W | 70.3%)",
-        "PL GEMM Accelerator @ 200MHz\n(0.777 W | 21.3%)",
-        "Device Static Power\n(0.307 W | 8.4%)"
+        "PS Quad-Core ARM A53 + DDR\n(2.442 W | 56.4%)",
+        "PL Dual-Engine @ 250 MHz\n(1.573 W | 36.3%)",
+        "Device Static Power\n(0.313 W | 7.2%)"
     ]
     pwr_colors = ["#4C72B0", "#DD8452", "#94A3B8"]
 
@@ -483,13 +501,247 @@ def plot_fig5_fpga_resource_and_power():
     )
     ax2.text(
         0, 0,
-        "Total Power\n3.652 W\n(28.0 GOPS/W)\nWNS: +0.361ns",
-        ha="center", va="center", fontsize=8.8, fontweight="bold"
+        "Total Power\n4.328 W\n(4.45-5.06 tok/J)\nWNS: +0.003ns",
+        ha="center", va="center", fontsize=8.5, fontweight="bold"
     )
-    ax2.set_title("(b) On-Chip Power & Energy Efficiency @ 200 MHz")
+    ax2.set_title("(b) Level 3 On-Chip Power & Efficiency @ 250 MHz")
 
     fig.tight_layout()
     save_fig(fig, "fig5_fpga_resource_and_power")
+
+
+def plot_fig6_ina260_power_ttfa(pspl_data):
+    """Figure 6: Live TI INA260 SOM Power, ZynqMP AMS Thermals & Streaming S2S TTFA Ablation (KR260 Level 3)."""
+    final_json = os.path.join(IEEE_FINAL_DIR, "ieee_power_ttfa_report.json")
+    ts_csv = os.path.join(IEEE_FINAL_DIR, "ina260_timeseries.csv")
+    unpin_json = os.path.join(IEEE_UNPIN_DIR, "ieee_power_ttfa_report.json")
+    if not (os.path.isfile(final_json) and os.path.isfile(ts_csv)):
+        print("[SKIP] Fig 6 skipped (missing ieee_power_ttfa_v3_final data)")
+        return
+
+    with open(final_json, "r", encoding="utf-8") as f:
+        rep = json.load(f)
+    unpin_rep = None
+    if os.path.isfile(unpin_json):
+        with open(unpin_json, "r", encoding="utf-8") as f:
+            unpin_rep = json.load(f)
+
+    # Read 10 Hz INA260 + AMS timeseries
+    t_arr, p_arr, ps_arr, pl_arr, ph_arr = [], [], [], [], []
+    with open(ts_csv, "r", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            t_arr.append(float(r["t_s"]))
+            p_arr.append(float(r["power_w"]))
+            ps_arr.append(float(r["ps_temp_c"]) if r.get("ps_temp_c") else np.nan)
+            pl_arr.append(float(r["pl_temp_c"]) if r.get("pl_temp_c") else np.nan)
+            ph_arr.append(r["phase"])
+    t_arr = np.array(t_arr)
+    p_arr = np.array(p_arr)
+    ps_arr = np.array(ps_arr)
+    pl_arr = np.array(pl_arr)
+
+    # Compute stall-corrected clean Decode & Mode 2 Active power directly from raw CSV + JSON
+    dec_samples = [p for p, ph in zip(p_arr, ph_arr) if ph == "m2_decode"]
+    dec_hi = [p for p in dec_samples if p >= 4.8]
+    dec_lo = [p for p in dec_samples if p < 4.8]
+    clean_dec_w = statistics.mean(dec_hi) if dec_hi else 6.511
+    idle_stall_w = statistics.mean(dec_lo) if dec_lo else 4.062
+
+    m2_pw = rep["mode2_power"]["per_wav"]
+    clean_15_dec_w = statistics.mean([w["decode_power_mean_w"] for w in m2_pw if (w["wall_s"] - w["infer_s"]) <= 0.5])
+    recon_e = 0.0
+    for w in m2_pw:
+        gap = max(0.0, w["wall_s"] - w["infer_s"] - 0.05)
+        recon_e += (w["energy_j"] - gap * idle_stall_w) if gap > 0.5 else w["energy_j"]
+    clean_m2_active_w = recon_e / sum(w["infer_s"] for w in m2_pw)
+
+    p_sum = next(v for v in rep["summary"].values() if isinstance(v, dict) and "idle" in v)
+    idle_w = p_sum["idle"]["mean_w"]
+    enc_w = p_sum["m2_encoder"]["mean_w"]
+    pre_w = p_sum["m2_prefill"]["mean_w"]
+    s2s_w = p_sum["s2s_stream"]["mean_w"]
+    m2_peak_w = max(p for p, ph in zip(p_arr, ph_arr) if ph.startswith("m2_"))
+    s2s_peak_w = p_sum["s2s_stream"]["max_w"]
+
+    fig = plt.figure(figsize=(16.0, 8.8))
+    gs = gridspec.GridSpec(2, 2, width_ratios=[1.36, 1.0], height_ratios=[1.0, 1.05], hspace=0.38, wspace=0.40)
+
+    # ---------------- Panel (a): Live 18-Min INA260 Power & AMS Die Temperature Trace ----------------
+    ax1 = fig.add_subplot(gs[0, 0])
+    # 1-second (10-sample) moving average for clean visualization + faint raw 10 Hz envelope
+    win = 10
+    p_smooth = np.convolve(p_arr, np.ones(win) / win, mode="same")
+    # Identify phase boundary timestamps
+    t_b_start = t_arr[next(i for i, ph in enumerate(ph_arr) if ph == "m2_cma_init")]
+    t_c_start = t_arr[next(i for i, ph in enumerate(ph_arr) if ph == "s2s_init")]
+
+    ax1.axvspan(0, t_b_start, color="#E2E8F0", alpha=0.55)
+    ax1.axvspan(t_b_start, t_c_start, color="#FEF3C7", alpha=0.35)
+    ax1.axvspan(t_c_start, t_arr[-1], color="#DBEAFE", alpha=0.30)
+
+    ax1.plot(t_arr, p_arr, color="#4C72B0", alpha=0.22, linewidth=0.55, label="INA260 Raw 10 Hz (Peak 7.07 W M2 / 7.46 W S2S)")
+    ax1.plot(t_arr, p_smooth, color="#1D4ED8", linewidth=1.25, label="INA260 1s Rolling Avg Power (W)")
+    ax1.axhline(idle_w, color="#475569", linestyle=":", linewidth=1.2, label=f"Idle Baseline: {idle_w:.2f} W (5.03 V / 0.78 A)")
+
+    ax1.set_xlim(0, t_arr[-1])
+    ax1.set_ylim(3.2, 9.6)
+    ax1.set_xlabel("Elapsed Suite Time (seconds, 11,002 samples @ 10 Hz)")
+    ax1.set_ylabel("KR260 SOM 5V Rail Power (W)", color="#1D4ED8")
+    ax1.tick_params(axis="y", labelcolor="#1D4ED8")
+
+    # Phase region labels cleanly separated at bottom-safe/top-safe locations
+    ax1.text((t_b_start + t_c_start) * 0.5, 3.38, "Phase B: Mode 2 (4T, 20 WAVs)", ha="center", fontsize=8.0, fontweight="bold", color="#92400E")
+    ax1.text((t_c_start + t_arr[-1]) * 0.5, 3.38, "Phase C: Streaming S2S (Pinned 2T+2T, 20 WAVs)", ha="center", fontsize=8.0, fontweight="bold", color="#1E3A8A")
+
+    # Secondary Y-axis for ZynqMP AMS PS & PL Die Temperatures
+    ax1_t = ax1.twinx()
+    ax1_t.grid(False)
+    ax1_t.plot(t_arr, ps_arr, color="#DC2626", linewidth=1.30, label=f"AMS PS Temp (Max {np.nanmax(ps_arr):.1f} °C)")
+    ax1_t.plot(t_arr, pl_arr, color="#059669", linewidth=1.30, label=f"AMS PL Temp (Max {np.nanmax(pl_arr):.1f} °C)")
+    ax1_t.axhline(35.0, color="#DC2626", linestyle="--", linewidth=1.0, alpha=0.65, label="Vivado Predicted Tj (35.0 °C)")
+    ax1_t.set_ylim(25.5, 43.0)
+    ax1_t.set_ylabel("ZynqMP AMS Die Temp (°C)", color="#B91C1C")
+    ax1_t.tick_params(axis="y", labelcolor="#B91C1C")
+
+    # Combined clean legend in clear top headroom
+    h1, l1 = ax1.get_legend_handles_labels()
+    h2, l2 = ax1_t.get_legend_handles_labels()
+    ax1.legend(h1 + h2, l1 + l2, loc="upper center", bbox_to_anchor=(0.5, 0.99), fontsize=7.1, ncol=2, framealpha=0.94)
+    ax1.set_title("(a) Live TI INA260 Board Power & ZynqMP AMS Thermal Stability (18.3-Min Run)")
+
+    # ---------------- Panel (b): Phase-by-Phase Power Breakdown vs Vivado Estimate ----------------
+    ax2 = fig.add_subplot(gs[0, 1])
+    p_cats = [
+        "Idle Baseline\n(5.03V / 0.78A)",
+        "Vivado On-Chip\n(Chip-Only Est.)",
+        "Streaming S2S\n(Pinned 2T+2T)",
+        "Mode 2 Encoder\n(16x16 OS + NEON)",
+        "Mode 2 Prefill\n(16x16 OS + NEON)",
+        "Mode 2 Active\n(20-WAV Clean)",
+        "Mode 2 Decode\n(GEMV64 4xHP)"
+    ]
+    p_vals = [idle_w, 4.328, s2s_w, enc_w, pre_w, clean_m2_active_w, clean_dec_w]
+    p_peaks = [p_sum["idle"]["max_w"], 4.328, s2s_peak_w, p_sum["m2_encoder"]["max_w"], p_sum["m2_prefill"]["max_w"], m2_peak_w, m2_peak_w]
+    p_cols = ["#94A3B8", "#CBD5E1", "#60A5FA", "#4C72B0", "#55A868", "#F59E0B", "#DD8452"]
+
+    y2 = np.arange(len(p_cats))
+    bars2 = ax2.barh(y2, p_vals, height=0.60, color=p_cols, edgecolor="black", linewidth=0.65)
+    bars2[1].set_hatch("///")
+
+    # Plot peak markers for measured phases
+    for idx in [2, 3, 4, 6]:
+        ax2.scatter([p_peaks[idx]], [idx], color="#B91C1C", marker="D", s=30, zorder=5,
+                    label="Measured Peak (W)" if idx == 2 else None)
+
+    for idx, (b, val) in enumerate(zip(bars2, p_vals)):
+        x_txt = max(val, p_peaks[idx]) + 0.22 if idx in [2, 3, 4, 6] else val + 0.16
+        if idx == 1:
+            txt = f"{val:.2f} W (est.)"
+        elif idx == 6:
+            txt = f"{val:.2f} W (pk {m2_peak_w:.2f}W)"
+        elif idx == 0:
+            txt = f"{val:.2f} W"
+        elif idx == 2:
+            txt = f"{val:.2f} W (pk {s2s_peak_w:.2f}W)"
+        else:
+            txt = f"{val:.2f} W (+{val - idle_w:.2f}W)"
+        ax2.text(x_txt, b.get_y() + b.get_height() / 2, txt, va="center", fontsize=7.4, fontweight="bold")
+
+    ax2.set_yticks(y2)
+    ax2.set_yticklabels(p_cats, fontsize=7.8)
+    ax2.invert_yaxis()
+    ax2.set_xlim(0, 12.5)
+    ax2.set_xlabel("Power Consumption (Watts)")
+    ax2.set_title("(b) Measured SOM Power by Phase vs. Vivado Estimate")
+    ax2.legend(loc="upper right", bbox_to_anchor=(0.99, 0.99), fontsize=7.4, framealpha=0.95)
+    ax2.text(
+        0.99, 0.85,
+        "Decode Efficiency (19.23 tok/s):\n• Total SOM: 2.95-3.04 tok/s/W\n• Dynamic (dP): 7.39-7.96 tok/s/W\n• Clean Mode 2: 63.2 J/wav",
+        transform=ax2.transAxes, ha="right", va="top", fontsize=7.1, fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="#FFF7ED", edgecolor="#DD8452", alpha=0.95)
+    )
+
+    # ---------------- Panel (c): Per-WAV TTFA (Sequential 22.57s vs Unpinned vs Pinned) ----------------
+    ax3 = fig.add_subplot(gs[1, 0])
+    labels = [short_wav_label(d["wav"]) for d in pspl_data]
+    pin_map = {r["wav"]: r for r in rep["streaming_s2s_ttfa"]["per_wav"]}
+    unp_map = {r["wav"]: r for r in unpin_rep["streaming_s2s_ttfa"]["per_wav"]} if unpin_rep else {}
+
+    seq_vals = [d["m2"]["total_s"] + d["tts"]["tts_s"] for d in pspl_data]
+    pin_ttfa = [pin_map[d["wav"]]["ttfa_s"] for d in pspl_data]
+    unp_ttfa = [unp_map[d["wav"]]["ttfa_s"] for d in pspl_data] if unp_map else [0.0] * len(pspl_data)
+
+    x3 = np.arange(len(labels))
+    w3 = 0.27
+    ax3.bar(x3 - w3, seq_vals, w3, label=f"Canonical Sequential 4T->4T (Avg {statistics.mean(seq_vals):.2f} s)", color="#4C72B0", edgecolor="black", linewidth=0.5)
+    if unp_map:
+        ax3.bar(x3, unp_ttfa, w3, label=f"Streaming Unpinned 4T+2T TTFA (Avg {statistics.mean(unp_ttfa):.2f} s, -34.3%)", color="#55A868", edgecolor="black", linewidth=0.5)
+    ax3.bar(x3 + w3, pin_ttfa, w3, label=f"Streaming Pinned 2T+2T TTFA (Avg {statistics.mean(pin_ttfa):.2f} s, -26.6%)", color="#DD8452", edgecolor="black", linewidth=0.5)
+
+    # Highlight top long-response TTFA wins
+    for idx_h, tag in [(5, "-72%"), (17, "-64%"), (1, "-63%")]:
+        ax3.annotate(
+            tag, xy=(idx_h, unp_ttfa[idx_h] if unp_map else pin_ttfa[idx_h]),
+            xytext=(idx_h, seq_vals[idx_h] + 1.8), ha="center", fontsize=7.5, fontweight="bold", color="#166534",
+            arrowprops=dict(arrowstyle="->", color="#166534", lw=0.9)
+        )
+
+    ax3.axvline(13.5, color="#333333", linestyle="-.", linewidth=1.1, alpha=0.8)
+    ax3.set_xticks(x3)
+    ax3.set_xticklabels(labels, rotation=24, ha="right", fontsize=7.8)
+    ax3.set_ylim(0, max(seq_vals) * 1.18)
+    ax3.set_ylabel("Time to First Audio / Full S2S (seconds)")
+    ax3.set_xlabel("Audio Prompt ID (01-14: Original | 15-20: Unseen OOD; 1-chunk prompts: 11, 13, 20)")
+    ax3.set_title("(c) Per-WAV Time-to-First-Audio (TTFA) vs. Canonical Sequential S2S Baseline")
+    ax3.legend(loc="upper right", fontsize=7.6, framealpha=0.94)
+
+    # ---------------- Panel (d): Scheduling Ablation Summary (TTFA Latency vs Throughput) ----------------
+    ax4 = fig.add_subplot(gs[1, 1])
+    seq_multi = [s for d, s in zip(pspl_data, seq_vals) if pin_map[d["wav"]]["chunks"] >= 2]
+    unp_multi = [u for d, u in zip(pspl_data, unp_ttfa) if pin_map[d["wav"]]["chunks"] >= 2]
+    pin_multi = [p for d, p in zip(pspl_data, pin_ttfa) if pin_map[d["wav"]]["chunks"] >= 2]
+
+    seq_long = [s for d, s in zip(pspl_data, seq_vals) if d["m2"]["tokens"] >= 90]
+    unp_long = [u for d, u in zip(pspl_data, unp_ttfa) if d["m2"]["tokens"] >= 90]
+    pin_long = [p for d, p in zip(pspl_data, pin_ttfa) if d["m2"]["tokens"] >= 90]
+
+    grp_names = ["All 20 WAVs\n(1,451 tok)", "Multi-Chunk >=2\n(17/20 WAVs)", "Long >=90 tok\n(6/20 WAVs)"]
+    s_grp = [statistics.mean(seq_vals), statistics.mean(seq_multi), statistics.mean(seq_long)]
+    u_grp = [statistics.mean(unp_ttfa), statistics.mean(unp_multi), statistics.mean(unp_long)]
+    p_grp = [statistics.mean(pin_ttfa), statistics.mean(pin_multi), statistics.mean(pin_long)]
+
+    xg = np.arange(len(grp_names))
+    wg = 0.25
+    b_s = ax4.bar(xg - wg, s_grp, wg, label="Sequential 4T->4T (Full S2S)", color="#4C72B0", edgecolor="black", linewidth=0.6)
+    b_u = ax4.bar(xg, u_grp, wg, label="Stream Unpinned 4T+2T (TTFA)", color="#55A868", edgecolor="black", linewidth=0.6)
+    b_p = ax4.bar(xg + wg, p_grp, wg, label="Stream Pinned 2T+2T (TTFA)", color="#DD8452", edgecolor="black", linewidth=0.6)
+
+    for b in b_s:
+        ax4.annotate(f"{b.get_height():.1f}s", xy=(b.get_x() + b.get_width() / 2, b.get_height()),
+                     xytext=(0, 2), textcoords="offset points", ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#1f3b6d")
+    for b, sv in zip(b_u, s_grp):
+        pct = (1.0 - b.get_height() / sv) * 100.0
+        ax4.annotate(f"{b.get_height():.1f}s\n(-{pct:.0f}%)", xy=(b.get_x() + b.get_width() / 2, b.get_height()),
+                     xytext=(0, 2), textcoords="offset points", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#166534")
+    for b, sv in zip(b_p, s_grp):
+        pct = (1.0 - b.get_height() / sv) * 100.0
+        ax4.annotate(f"{b.get_height():.1f}s\n(-{pct:.0f}%)", xy=(b.get_x() + b.get_width() / 2, b.get_height()),
+                     xytext=(0, 2), textcoords="offset points", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#9A3412")
+
+    ax4.set_xticks(xg)
+    ax4.set_xticklabels(grp_names, fontsize=8.2)
+    ax4.set_ylim(0, 48.0)
+    ax4.set_ylabel("Mean Latency (seconds)")
+    ax4.set_title("(d) TTFA Reduction by Response Length & Core-Pinning Tradeoff")
+    ax4.legend(loc="upper left", fontsize=7.2, framealpha=0.95)
+    ax4.text(
+        0.98, 0.98,
+        "Pin (2T+2T) vs Unpin (4T+2T):\n• Decode: 10.6 vs 5.0 t/s (+2.1x)\n• Wall: 34.8 vs 33.6s (DDR4/L2)\n• Batch winner: Seq 22.6s",
+        transform=ax4.transAxes, ha="right", va="top", fontsize=7.0,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#F8FAFC", edgecolor="#64748B", alpha=0.95)
+    )
+
+    save_fig(fig, "fig6_ina260_power_ttfa")
 
 
 def main():
@@ -507,7 +759,8 @@ def main():
     plot_fig3_fp32_vs_kr260_accuracy(fp32_data, quiz_data)
     plot_fig4_roofline_and_gemm_gops(gemm_data)
     plot_fig5_fpga_resource_and_power()
-    print("\n[ALL DONE] Generated 5 publication-ready figures (.png + .pdf) in:", OUT_DIR)
+    plot_fig6_ina260_power_ttfa(pspl_data)
+    print("\n[ALL DONE] Generated 6 publication-ready figures (.png + .pdf) in:", OUT_DIR)
 
 
 if __name__ == "__main__":

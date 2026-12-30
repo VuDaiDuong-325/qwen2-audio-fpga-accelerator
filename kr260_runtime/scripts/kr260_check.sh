@@ -10,11 +10,11 @@
 #   ./kr260_check.sh clean              (xem truoc: file KV260 se bi chuyen di dau; KHONG xoa gi)
 #   ./kr260_check.sh clean --apply      (chuyen file KV260 sang thu muc luu tru ngoai thu muc nay)
 # Bien moi truong (tuy chon):
-#   KDIM=auto FCLK=200 REPEAT=3 DDRMB=32 MAXDDR=30 SPLITN=16384 RUN_RETRY=4 NPU_ALLOC_RETRY=40   PKG=../pkg_v1/vectors   FUNCS=llm_mlp,projector  LAYERS=0
+#   KDIM=auto FCLK=250 REPEAT=3 DDRMB=32 MAXDDR=30 SPLITN=16384 RUN_RETRY=4 NPU_ALLOC_RETRY=40   PKG=../pkg_v1/vectors   FUNCS=llm_mlp,projector  LAYERS=0
 #   YES=1 (tra loi 'y' cho moi cau xac nhan)   PL_LOADED=1 (da biet bitstream NPU dang nap)   ARCHIVE=<thu muc luu tru>
 # AN TOAN (board dung chung):
 #   * Khong sua boot args / device-tree / kernel. Bo nho NPU xin tu CMA heap (khong dung 0x70000000).
-#   * Moi buoc cham thanh ghi PL (0xA0000000) deu doi xac nhan bitstream da nap + doc VERSION == 0x00060001 truoc.
+#   * Moi buoc cham thanh ghi PL (0xA0000000) deu doi xac nhan bitstream da nap + doc VERSION == 0x00090002 (hoac EXPECT_VERSION) truoc.
 #   * Buoc 'bit' THAY THE thiet ke PL hien tai: hoi xac nhan, in ra ai dang dang nhap.
 #   * Chi dung binary build bang -DNPU_DMAHEAP (script tu kiem tra, tu bien dich lai neu thieu).
 # Log tung buoc: ./logs/<buoc>.log
@@ -23,12 +23,12 @@ set -o pipefail
 cd "$(dirname "$0")" || exit 1
 
 KDIM=${KDIM:-auto}
-FCLK=${FCLK:-200}            # xung PL (MHz) sau MMCM, chi de tinh hieu suat so voi ly tuong
+FCLK=${FCLK:-250}            # xung PL (MHz) sau MMCM (Level 3 = 250 MHz), chi de tinh hieu suat so voi ly tuong
 REPEAT=${REPEAT:-3}
 DDRMB=${DDRMB:-32}           # kich thuoc buffer CMA moi lan chay (MB): nho hon -> de xin hon khi CMA phan manh; moi case (ke ca manh lm_head 16384 cot) < 20 MB
 MAXDDR=${MAXDDR:-30}         # bo qua case can > 30 MB
 SPLITN=${SPLITN:-16384}      # chia lm_head theo cot
-EXPECT_VERSION=0x00060001    # RTL v8
+EXPECT_VERSION=${EXPECT_VERSION:-0x00090002}    # Level 3A v3.1 RTL @ 250 MHz (override EXPECT_VERSION=0x00090001 / 0x00080001 / 0x00070001 / 0x00060001 cho ban cu)
 if [ -z "$PKG" ]; then
   for c in ../pkg_v1/vectors ./pkg_v1/vectors ../vectors ./vectors; do [ -f "$c/INDEX.json" ] && PKG=$c && break; done
 fi
@@ -103,14 +103,14 @@ need_pl() {     # bitstream NPU da nap + VERSION dung. Chay 1 lan moi lan goi sc
   [ $VER_OK -eq 1 ] && return 0
   preflight; need_heap_and_driver
   if [ "$PL_LOADED" != 1 ] && [ $PL_DONE -ne 1 ]; then
-    confirm "Bitstream NPU (RTL v8, cho KR260) da duoc nap vao PL chua? (doc 0xA0000000 khi chua nap co the treo board dung chung)" \
+    confirm "Bitstream NPU (Level 3A $EXPECT_VERSION, cho KR260) da duoc nap vao PL chua? (doc 0xA0000000 khi chua nap co the treo board dung chung)" \
       || die "hay chay './kr260_check.sh bit' (can chu board dong y) roi thu lai"
   fi
   [ -f regver.c ] || write_regver
   [ -x regver ] || run build_regver gcc -O2 -Wall -o regver regver.c
   echo; echo "################ [ver] sudo ./regver"
   local out; out=$(sudo ./regver 2>&1 | tee logs/ver.log); echo "$out"
-  echo "$out" | grep -qi "VERSION=$EXPECT_VERSION" || die "VERSION khong phai $EXPECT_VERSION - bitstream sai/chua nap/dia chi sai. DUNG lai, gui ket qua cho Claude"
+  echo "$out" | grep -qi "VERSION=$EXPECT_VERSION" || die "VERSION khong phai $EXPECT_VERSION - bitstream sai/chua nap/dia chi sai (neu test ban v6 cu, dat EXPECT_VERSION=0x00060001)"
   VER_OK=1
 }
 
