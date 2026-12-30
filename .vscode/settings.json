@@ -1,0 +1,24 @@
+{
+  "files.eol": "\n",
+  "files.encoding": "utf8",
+  "files.insertFinalNewline": true,
+  "files.trimTrailingWhitespace": true,
+  "editor.insertSpaces": true,
+  "editor.tabSize": 4,
+  "files.associations": {
+    "*.xdc": "tcl"
+  },
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/.venv": true,
+    "**/.ipynb_checkpoints": true,
+    "**/pkg_v*": true
+  },
+  "search.exclude": {
+    "**/__pycache__": true,
+    "**/.venv": true,
+    "**/.ipynb_checkpoints": true,
+    "**/pkg_v*": true,
+    "**/results_and_evaluation/tts_output_wavs": true
+  }
+}

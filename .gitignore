@@ -1,0 +1,49 @@
+# Python & Jupyter artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Compiled C/C++ binaries & objects
+*.o
+*.obj
+*.exe
+*.out
+*.so
+*.dll
+*.a
+llm_runtime
+npu_run_case
+npu_mbench
+ps_bench
+
+# FPGA build & runtime large artifacts (keep out of Git)
+vivado_proj/
+outputs/
+.Xil/
+*.bit
+*.xsa
+*.dcp
+*.jou
+*.log
+pkg_v*/
+*.onnx
+*.onnx.json
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.f32
+*.i32
+in_clip*/
+
+# OS & temporary editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/ipch/
