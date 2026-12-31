@@ -85,7 +85,8 @@ def run_pure_mode2_power(wav_list, args, bin_path, pkg_dir, tmpl_path, mon, out_
             spec_k=args.spec_k, max_m=args.max_m, poll_us=0,
             stream_text=False, cpu_affinity=None,
         )
-    print(f"  [Init] LlmSession (--serve, {args.threads}T) pinned CMA ONCE in {llm.init_s:.2f}s", flush=True)
+    hw_tag = f" | {llm.hw_info}" if getattr(llm, "hw_info", "") else ""
+    print(f"  [Init] LlmSession (--serve, {args.threads}T) pinned CMA ONCE in {llm.init_s:.2f}s{hw_tag}", flush=True)
 
     results = []
     try:
@@ -610,6 +611,16 @@ def main():
     print("=" * 86)
     print(f"  WAVs={len(wav_list)} | Threads={args.threads} | TTS_Threads={args.tts_threads} | "
           f"Idle={args.idle_s:.0f}s | INA260={args.hz:.0f}Hz | Out={os.path.abspath(args.out_dir)}")
+    # Automatically reclaim stale Linux page cache if running as root before CMA pinning
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            if hasattr(os, "sync"):
+                os.sync()
+            with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as fdc:
+                fdc.write("3\n")
+            print("  [Mem] Dropped Linux page cache (sync + drop_caches=3) before suite start.", flush=True)
+        except OSError:
+            pass
     check_board_health("npu")
 
     mon = BoardPowerMonitor(sample_hz=args.hz)

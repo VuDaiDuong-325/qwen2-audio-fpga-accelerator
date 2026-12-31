@@ -30,28 +30,26 @@ flowchart LR
 
 ## II. Final Results (`Level 3A v3.1 @ 250 MHz`)
 
-> **Status:** `***` denotes on-board Kria KR260 measurements pending execution with the latest hardened **`Level 3A v3.1` (`0x0009_0002 @ 250 MHz`)** bitstream and `v3.1` runtime. Previous Level 3 (`0x0009_0001 @ 250 MHz`) figures and complete logs remain archived in [`BENCHMARK_20WAVS_EVALUATION.md`](results_and_evaluation/evaluation_reports/BENCHMARK_20WAVS_EVALUATION.md).
-
 ### 1. Hardware Acceleration, Bit-True Verification & Speech-to-Speech Latency on Kria KR260
-Evaluated across the 20-query audio benchmark suite (`1,451` generated tokens) comparing **Mode 1 (`100% PS` — 4-thread ARM Cortex-A53 NEON)** against **Mode 2 (`PS + PL` — Persistent `--serve` + 250 MHz Hybrid Dual-Engine PL + Persistent Piper TTS)**:
+Evaluated across the 20-query audio benchmark suite (`1,451` generated tokens) comparing **Mode 1 (`100% PS` — 4-thread ARM Cortex-A53 NEON)** against **Mode 2 (`PS + PL` — Persistent `--serve` + 250 MHz Hybrid Dual-Engine PL `0x0009_0002` + Persistent Piper TTS)**:
 
 | Evaluation Metric (20 WAVs, `1,451` tokens) | Mode 1: `100% PS` (CPU) | Mode 2: `PS + PL` (`v3.1 @ 250 MHz`) | Speedup / Outcome |
 | :--- | :---: | :---: | :---: |
-| **Output Equivalence (`PS + PL` vs. `100% PS`)** | Baseline | **`***`** | `WordSim = ***`, `WER = ***` (20/20 files) |
-| **Total LLM Inference Time (20 `.wav` files)** | `***` | **`***`** | **`***`** (overall steady-state) |
-| **Average LLM Latency per `.wav` Query** | `***` | **`***`** | Peak **`***`** (`***` on `11.wav`) |
-| **Phase 1: Audio Encoder (32-layer Whisper)** | `***` | **`***`** | **`***`** (with Level 3B PL Attention) |
-| **Phase 2: LLM Prefill (24-layer Qwen2)** | `***` | **`***`** | **`***`** |
-| **Phase 3: LLM Decode (`M = 1`, `64-MAC GEMV 4×HP`)** | `***` | **`***`** | **`***`** (peak `***` tok/s) |
-| **PS↔PL Data Transfer & Cache (`M2 Xfer`)** | `0.00 s` | **`***`** | `***` of Mode 2 |
-| **Phase 4: Persistent Piper TTS (`Text -> .wav`)** | — | **`***`** | **`RTF = ***`** (`22.05 kHz` PCM) |
-| **Full Sequential S2S Latency (`M2 + TTS`)** | — | **`***`** | **`***`** total `.wav -> .wav` on `11.wav` |
-| **Streaming S2S `TTFA` (Unpinned / Pinned)** | — | **`***` / `***`** | **`***`** TTFA reduction vs. Sequential |
-| **Sustained PL GEMM Peak Throughput (`41/41` layers)** | `***` | **`***`** | `***` of theoretical peak (`128.0 GOPS`) |
+| **Output Equivalence (`PS + PL` vs. `100% PS`)** | Baseline | **`100.00%` Bit-True** | `WordSim = 100.00%`, `WER = 0.00%` (`20/20` files, 6-way verified) |
+| **Total LLM Inference Time (20 `.wav` files)** | `6,424.05 s` (`107.1 min`) | **`212.48 s`** | **`30.23x`** (Orig 14: `31.14x` / OOD 6: `27.31x`) |
+| **Average LLM Latency per `.wav` Query** | `321.20 s/wav` | **`10.62 s/wav`** | Peak **`37.15x`** (`4.40 s` on `11.wav`) |
+| **Phase 1: Audio Encoder (32-layer Whisper)** | `3,763.83 s` | **`101.38 s`** | **`37.13x`** (with Level 3B PL Attention) |
+| **Phase 2: LLM Prefill (24-layer Qwen2)** | `1,656.66 s` | **`35.00 s`** | **`47.33x`** |
+| **Phase 3: LLM Decode (`M = 1`, `64-MAC GEMV 4×HP`)** | `1,000.39 s` (`1.46 tok/s`) | **`73.19 s`** (**`20.06 tok/s`** avg) | **`13.67x`** (peak **`21.85 tok/s`**, `4.51–4.92 tok/J` chip) |
+| **PS↔PL Data Transfer & Cache (`M2 Xfer`)** | `0.00 s` | **`0.18 s/wav`** (`3.51 s` total) | `1.7%` of Mode 2 |
+| **Phase 4: Persistent Piper TTS (`Text -> .wav`)** | — | **`11.67 s/wav`** (`233.45 s` total) | **`RTF = 0.562`** (`22.05 kHz` PCM, `415.38 s` audio) |
+| **Full Sequential S2S Latency (`M2 + TTS`)** | — | **`22.30 s/wav`** | **`5.92 s`** total `.wav -> .wav` on `11.wav` |
+| **Streaming S2S `TTFA` (Unpinned / Pinned)** | — | **`14.51 s` / `15.82 s`** | **`-34.9%` / `-29.0%`** vs. Sequential (`-73.2%` / `-60.5%` vs. self seq-equiv; Long-6: `-51.5%` / `-48.0%`) |
+| **Sustained PL GEMM Peak Throughput (`41/41` layers)** | `~2.1 – 7.6 GOPS` | **`126.16 GOPS`** (`41/41` Bit-True) | **`98.56%`** of theoretical peak (`128.0 GOPS` on `L00/fc2`) |
 | **Vivado Post-Route On-Chip Power & Utilization** | — | **`4.444 W`** (`Tj = 35.3°C`) | LUT `29.59%`, FF `22.95%`, DSP `30.85%`, BRAM `72.57%`, URAM `31.25%` |
-| **Measured 5V SOM Power (`TI INA260`) & Die Temp (`AMS`)** | — | **`***`** (`PS/PL max: ***`) | **`***`** board-level `tok/s/W` |
+| **Measured 5V SOM Power (`TI INA260`) & Die Temp (`AMS`)** | — | **`5.57 W` M2 Active / `6.27–6.39 W` Decode / `4.89 W` S2S** (`PS/PL max: 29.2°C / 25.3°C`) | **`3.13–3.19 tok/s/W`** SOM / **`7.82–8.21 tok/s/W`** dynamic (`ΔP = +2.44 to +2.56 W`) |
 
-*(One-time Cold-Start overhead excluded from steady-state: Mode 2 CMA Init `--serve` `***`, Encoder Page-Cache Warm-up `***`, Persistent Piper ONNX Init `***`).*
+*(One-time Cold-Start overhead excluded from steady-state: Mode 2 CMA Init `--serve` `9.13 s`, Encoder Page-Cache Warm-up `11.95 s`, Persistent Piper ONNX Init `3.29 s`. Measured on clean Kria KR260 silicon with bitstream `HW_VERSION = 0x0009_0002 @ 250.000 MHz`; independently cross-verified by INA260 Phase B clean Mode 2 run at `213.08 s` total / `10.65 s/wav` / `20.01 tok/s` avg.)*
 
 <p align="center">
   <img src="results_and_evaluation/evaluation_reports/figures/fig1_e2e_speedup_20wavs.png" alt="End-to-End Speedup across 20 WAVs" width="100%">
@@ -76,7 +74,7 @@ End-to-end numerical and semantic comparison between quantized **`INT8 P1.5`** o
 | **6 Unseen OOD Queries** *(426 tokens)* | Teacher-Forced **Top-1 / Top-5 Agreement** | **`93.90%` / `100.00%`** | **`91.57%` Semantic Cosine Similarity** (near `BF16` at `96.56%`) |
 | **50 Calibration Audio Clips** *(3,410 tokens)* | Teacher-Forced **Top-1 Agreement & KL Div** | **`91.96%`** (`KL = 0.0248`) | **`0.0 / 1000`** catastrophic token flips |
 | **150-Question OOD Audio Quiz** | Multiple-Choice **Accuracy** | **`107 / 150` (`71.3%`)** | **Identical to `BF16` (`71.3%`)**, statistically indistinguishable from `FP32` (`74.0%`, McNemar $p = 0.344$) |
-| **KR260 `v3.1` On-Board Bit-True Check** | `Mode 2 (PS+PL)` vs. `Mode 1 (100% PS)` | **`***`** | Pending `0x0009_0002` board run |
+| **KR260 `v3.1` On-Board Bit-True Check** | `Mode 2 (PS+PL)` vs. `Mode 1 (100% PS)` | **`100.00%` (`0.00%` WER)** | `20/20` WAVs (`1,451/1,451` tokens) bit-exact on `0x0009_0002` (6-way verified) |
 
 <p align="center">
   <img src="results_and_evaluation/evaluation_reports/figures/fig3_fp32_vs_kr260_accuracy.png" alt="Accuracy Comparison FP32 vs KR260 INT8" width="100%">

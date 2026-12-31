@@ -338,28 +338,56 @@ class LlmSession:
             env=env,
         )
         self.init_lines = []
+        self.hw_info = ""
         ready = False
         for line in self.proc.stdout:
             self.init_lines.append(line)
+            if "[npu] hw_version" in line:
+                self.hw_info = line.strip()
             if line.strip() == "READY":
                 ready = True
                 break
         self.init_s = time.perf_counter() - t0
         if not ready:
-            tail = "".join(self.init_lines[-15:])
+            rc = self.proc.poll()
+            tail = "".join(self.init_lines[-20:])
             self.close()
-            raise RuntimeError(f"llm_runtime --serve failed to start:\n{tail}")
+            raise RuntimeError(f"llm_runtime --serve failed to start (exit={rc}):\n{tail}")
+
+    @staticmethod
+    def _explain_exit_code(rc):
+        if rc is None:
+            return "unknown (process still running or pipe closed)"
+        if rc == -9:
+            return "-9 (SIGKILL — likely Linux OOM killer; run 'sync && echo 3 | sudo tee /proc/sys/vm/drop_caches')"
+        if rc == -11:
+            return "-11 (SIGSEGV — segmentation fault)"
+        if rc == -7:
+            return "-7 (SIGBUS — bus/MMIO alignment error)"
+        if rc == -6:
+            return "-6 (SIGABRT — aborted)"
+        return str(rc)
 
     def run_wav(self, wav_path, out_txt, on_sentence=None, on_line=None):
         """Send one WAV utterance to persistent daemon; stream sentences via callback."""
         if self.proc is None or self.proc.poll() is not None:
-            raise RuntimeError("llm_runtime --serve process is not running.")
+            rc = None if self.proc is None else self.proc.poll()
+            raise RuntimeError(f"llm_runtime --serve process is not running (exit={self._explain_exit_code(rc)}).")
         req = f"{os.path.abspath(wav_path)}\t{os.path.abspath(out_txt)}\n"
-        self.proc.stdin.write(req)
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(req)
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            rc = self.proc.poll()
+            raise RuntimeError(
+                f"llm_runtime --serve stdin broken before '{os.path.basename(wav_path)}' "
+                f"(exit={self._explain_exit_code(rc)}): {exc}"
+            ) from exc
         lines = []
+        saw_done = False
         for line in self.proc.stdout:
             if line.strip() == "DONE_UTTERANCE":
+                saw_done = True
                 break
             lines.append(line)
             if on_line is not None:
@@ -368,8 +396,24 @@ class LlmSession:
                 sent = line[len("STREAM_SENTENCE:"):].strip()
                 if sent:
                     on_sentence(sent)
-            elif "[npu] cap" in line or "[npu] het CMA" in line or "[npu] ERR" in line:
+            elif any(k in line for k in (
+                "[npu] cap", "[npu] het CMA", "[npu] ERR", "[npu] BUSY",
+                "[npu] TIMEOUT", "[npu] HW_VERSION", "that bai", "DUNG LAI",
+            )):
                 print(f"  {line.strip()}", flush=True)
+        if not saw_done:
+            rc = self.proc.poll()
+            if rc is None:
+                try:
+                    rc = self.proc.wait(timeout=2)
+                except Exception:
+                    rc = self.proc.poll()
+            tail = "".join(lines[-25:]).strip() or "(no output before exit)"
+            raise RuntimeError(
+                f"llm_runtime --serve exited unexpectedly during '{os.path.basename(wav_path)}' "
+                f"without DONE_UTTERANCE (exit={self._explain_exit_code(rc)}).\n"
+                f"--- llm_runtime last output ---\n{tail}\n-------------------------------"
+            )
         return "".join(lines)
 
     def close(self):

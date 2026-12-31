@@ -595,6 +595,41 @@ def main():
     print(f"Running benchmark on {len(wav_files)} WAV files | Mode 1: 100% PS ({args.ps_mode}) | Mode 2: PS + PL (npu)")
     print(f"Parameters: max_new={args.max_new}, threads={args.threads}")
 
+    # Pre-flight check before spending ~100 min on Mode 1: verify FPGA bitstream state & report RAM/CMA
+    def _board_mem_and_drop_caches(drop=False):
+        if drop and hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                if hasattr(os, "sync"):
+                    os.sync()
+                with open("/proc/sys/vm/drop_caches", "w", encoding="utf-8") as fdc:
+                    fdc.write("3\n")
+                print("  [Mem] Dropped Linux page cache (sync + drop_caches=3) before Mode 2 CMA pin.", flush=True)
+            except OSError as exc:
+                print(f"  [WARN] Could not drop page cache: {exc}", flush=True)
+        mem = {}
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fm:
+                for ln in fm:
+                    k = ln.split(":", 1)[0]
+                    if k in ("MemAvailable", "CmaFree", "CmaTotal"):
+                        mem[k] = int(ln.split()[1]) // 1024
+        except OSError:
+            pass
+        fpga_st = "unknown"
+        try:
+            with open("/sys/class/fpga_manager/fpga0/state", "r", encoding="utf-8") as fs:
+                fpga_st = fs.read().strip()
+        except OSError:
+            pass
+        if mem or fpga_st != "unknown":
+            print(f"  [Board Check] FPGA={fpga_st} | MemAvailable={mem.get('MemAvailable', '?')} MB | "
+                  f"CmaFree={mem.get('CmaFree', '?')}/{mem.get('CmaTotal', '?')} MB", flush=True)
+        return fpga_st
+
+    fpga_st_init = _board_mem_and_drop_caches(drop=False)
+    if fpga_st_init not in ("operating", "unknown"):
+        sys.exit(f"ERROR: FPGA state is '{fpga_st_init}' (expected 'operating'). Load bitstream via ./run.sh before benchmarking.")
+
     # Run Mode 1 (100% PS)
     m1_results = []
     if args.ps_mode == "torch":
@@ -635,13 +670,16 @@ def main():
             sys.path.insert(0, script_dir)
             import run_s2s
         print("\n[Step 2/2] Running Mode 2: PS + PL (Persistent --serve INT8 GEMM Accelerator on KR260)...")
+        # Mode 1 ran 20 WAVs (~1.8 GB page cache). Reclaim page cache before pinning ~512 MB CMA to prevent OOM kill!
+        _board_mem_and_drop_caches(drop=True)
         llm_sess = run_s2s.LlmSession(
             bin_path, pkg_dir, tmpl_path, backend="npu", threads=args.threads,
             max_new=args.max_new, spec_k=args.spec_k, max_m=args.max_m,
             poll_us=args.poll_us, stream_text=False, verbose=True,
         )
         m2_init_s = llm_sess.init_s
-        print(f"  [Mode 2 Init] Pinned CMA weights ONCE in {m2_init_s:.2f}s (--serve)")
+        hw_tag = f" | {llm_sess.hw_info}" if getattr(llm_sess, "hw_info", "") else ""
+        print(f"  [Mode 2 Init] Pinned CMA weights ONCE in {m2_init_s:.2f}s (--serve){hw_tag}")
         try:
             if do_warmup:
                 warm_wf = wav_files[0]

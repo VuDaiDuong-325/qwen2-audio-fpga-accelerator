@@ -65,7 +65,7 @@
 #endif
 
 static double now_s() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
-[[noreturn]] static void die(const char *fmt, const char *a = "", const char *b = "") { fprintf(stderr, fmt, a, b); fprintf(stderr, "\n"); exit(2); }
+[[noreturn]] static void die(const char *fmt, const char *a = "", const char *b = "") { fprintf(stderr, fmt, a, b); fprintf(stderr, "\n"); fflush(stderr); exit(2); }
 
 // ----------------------------------------------------------------------------- nhom luong (tuy chon --threads N; mac dinh 1 = khong tao luong)
 struct Pool {
@@ -485,6 +485,18 @@ struct NpuBackend : Backend {
         if (open_regs() < 0) exit(2);
 #ifndef RT_FAKE_NPU
         hw_ver = regs[NPU_REG_VERSION];
+        if (hw_ver == 0u || hw_ver == 0xFFFFFFFFu || hw_ver < 0x00060001u || hw_ver > 0x000FFFFFu) {
+            fprintf(stderr, "[npu] HW_VERSION khong hop le: 0x%08x (bitstream NPU chua nap dung hoac loi AXI-Lite)\n", hw_ver);
+            fflush(stderr);
+            exit(2);
+        }
+        {
+            uint32_t init_st = regs[NPU_REG_CTRL];
+            if (init_st & NPU_ST_BUSY) {
+                fprintf(stderr, "[npu] CANH BAO: PL dang BUSY (ctrl=0x%x) ngay luc khoi dong\n", init_st);
+                fflush(stderr);
+            }
+        }
         tier1_hw = (hw_ver >= NPU_HW_VER_TIER1) && !getenv("RT_NO_TIER1");
         tier2_hw = (hw_ver >= NPU_HW_VER_TIER2) && !getenv("RT_NO_TIER2");
         tier3_hw = (hw_ver >= NPU_HW_VER_TIER3) && !getenv("RT_NO_TIER3");
@@ -497,6 +509,7 @@ struct NpuBackend : Backend {
                 hw_ver,
                 (hw_ver >= NPU_HW_VER_TIER3_1) ? "Level 3A (v9.2)" : (tier3_hw ? "Level 3A (v9.1)" : (tier2_hw ? "Level 2 Opt2B (v8.1)" : (tier1_hw ? "Tier 1 (v7.1)" : "legacy (v6)"))),
                 pl_clk_mhz, (int)use_gemv64, (int)use_packed_b, (int)use_hw_requant, (int)tier1_hw);
+        fflush(stderr);
 #endif
         // 1) chia cac GEMM thanh manh (lm_head chia theo cot), tinh scratch can dung
         int max_np_dense = 0;
@@ -617,8 +630,10 @@ struct NpuBackend : Backend {
         {
             double tw = now_s();
             while (regs[NPU_REG_CTRL] & NPU_ST_BUSY) {
-                if (now_s() - tw > 0.005) {
-                    fprintf(stderr, "[npu] BUSY: PL dang ban truoc khi ghi cfg (st=0x%x)\n", regs[NPU_REG_CTRL]);
+                if (now_s() - tw > 0.5) {
+                    fprintf(stderr, "[npu] BUSY: PL dang ban >500ms truoc khi ghi cfg (st=0x%x, M=%d N=%d K=%d flg=0x%x mode=%u)\n",
+                            regs[NPU_REG_CTRL], M, N, K, flags_reg, out_mode);
+                    fflush(stderr);
                     return -3;
                 }
                 Pool::relax();
@@ -691,7 +706,12 @@ struct NpuBackend : Backend {
             }
         }
         npu_cache_flush_inv(out_va, out_bytes);
-        if (st & NPU_ST_ERR) { fprintf(stderr, "[npu] ERR (cau hinh khong hop le)\n"); return -1; }
+        if (st & NPU_ST_ERR) {
+            fprintf(stderr, "[npu] ERR (cfg khong hop le hoac S2MM DMA SLVERR/DECERR/INTERR) st=0x%x M=%d N=%d K=%d kdim=%u flg=0x%x mode=%u\n",
+                    st, M, N, K, kdim, flags_reg, out_mode);
+            fflush(stderr);
+            return -1;
+        }
         return 0;
 #endif
     }

@@ -47,16 +47,22 @@ plt.rcParams.update({
 
 RESULT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ROOT_DIR = os.path.abspath(os.path.join(RESULT_DIR, ".."))
-PSPL_JSON = os.path.join(ROOT_DIR, "PL", "Update_ver", "v3_result", "bench_full20_v3", "pspl_compare_report.json")
+PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "bench_full20_v3_1", "pspl_compare_report.json")
 if not os.path.isfile(PSPL_JSON):
-    PSPL_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "bench_full20_v2", "pspl_compare_report.json")
+    PSPL_JSON = os.path.join(ROOT_DIR, "PL", "Update_ver", "v3_result", "bench_full20_v3", "pspl_compare_report.json")
 if not os.path.isfile(PSPL_JSON):
     PSPL_JSON = os.path.join(RESULT_DIR, "compare_result", "int8_ps_pl_compare", "pspl_compare_report.json")
 FP32_JSON = os.path.join(RESULT_DIR, "compare_result", "fp32_vs_kr260_int8_report.json")
-GEMM_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "report_all.json")
+GEMM_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "report_all_v3.1.json")
+if not os.path.isfile(GEMM_JSON):
+    GEMM_JSON = os.path.join(ROOT_DIR, "kr260", "tools", "report_all.json")
 QUIZ_JSON = os.path.join(ROOT_DIR, "Notebook", "qint8_report_quality_colab", "quiz_report.json")
-IEEE_FINAL_DIR = os.path.join(ROOT_DIR, "kr260", "tools", "ieee_power_ttfa_v3_final")
-IEEE_UNPIN_DIR = os.path.join(ROOT_DIR, "kr260", "tools", "ieee_power_ttfa_v3")
+IEEE_FINAL_DIR = os.path.join(ROOT_DIR, "kr260", "tools", "ieee_power_ttfa_v3_1_pinned")
+if not os.path.isdir(IEEE_FINAL_DIR):
+    IEEE_FINAL_DIR = os.path.join(ROOT_DIR, "kr260", "tools", "ieee_power_ttfa_v3_final")
+IEEE_UNPIN_DIR = os.path.join(ROOT_DIR, "kr260", "tools", "ieee_power_ttfa_v3_1_unpinned")
+if not os.path.isdir(IEEE_UNPIN_DIR):
+    IEEE_UNPIN_DIR = os.path.join(ROOT_DIR, "kr260", "tools", "ieee_power_ttfa_v3")
 OUT_DIR = os.path.join(os.path.dirname(__file__), "figures")
 
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -96,7 +102,7 @@ def plot_fig1_e2e_speedup(pspl_data):
         color="#4C72B0", edgecolor="black", linewidth=0.6
     )
     rects2 = ax1.bar(
-        x + width / 2, m2_tot, width, label="Mode 2: PS + PL (KR260 Level 3 Dual-Engine @ 250 MHz)",
+        x + width / 2, m2_tot, width, label="Mode 2: PS + PL (KR260 Level 3A v3.1 @ 250 MHz)",
         color="#DD8452", edgecolor="black", linewidth=0.6
     )
 
@@ -453,23 +459,23 @@ def plot_fig4_roofline_and_gemm_gops(gemm_data):
 
 
 def plot_fig5_fpga_resource_and_power():
-    """Figure 5: Xilinx Kria KR260 (XCK26) Level 3 FPGA Resource Utilization & On-Chip Power Breakdown."""
+    """Figure 5: Xilinx Kria KR260 (XCK26) Level 3A v3.1 FPGA Resource Utilization & On-Chip Power Breakdown."""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.5), gridspec_kw={"width_ratios": [1.2, 1.0]})
 
-    # Panel A: FPGA Resource Utilization (from Level 3 impl_1/gemm_system_wrapper_utilization_placed.rpt)
+    # Panel A: FPGA Resource Utilization (from Level 3A v3.1 impl_1/gemm_system_wrapper_utilization_placed.rpt)
     res_names = [
-        "CLB LUTs\n(34,721 / 117,120)",
-        "CLB Flip-Flops\n(52,953 / 234,240)",
+        "CLB LUTs\n(34,657 / 117,120)",
+        "CLB Flip-Flops\n(53,769 / 234,240)",
         "Block RAM (36Kb)\n(104.5 / 144)",
         "UltraRAM (288Kb)\n(20 / 64)",
         "DSP48E2 Slices\n(385 / 1,248)"
     ]
-    used_pct = [29.65, 22.61, 72.57, 31.25, 30.85]
+    used_pct = [29.59, 22.95, 72.57, 31.25, 30.85]
     avail_pct = [100.0 - u for u in used_pct]
 
     x = np.arange(len(res_names))
     w = 0.52
-    b_used = ax1.bar(x, used_pct, w, label="Used by Level 3 Dual-Engine (16x16 GEMM + 64-MAC GEMV)", color="#4C72B0", edgecolor="black", linewidth=0.6)
+    b_used = ax1.bar(x, used_pct, w, label="Used by Level 3A v3.1 Dual-Engine (16x16 GEMM + 64-MAC GEMV)", color="#4C72B0", edgecolor="black", linewidth=0.6)
     ax1.bar(x, avail_pct, w, bottom=used_pct, label="Available Headroom on XCK26", color="#E2E8F0", edgecolor="black", linewidth=0.6)
 
     for b, u in zip(b_used, used_pct):
@@ -480,16 +486,16 @@ def plot_fig5_fpga_resource_and_power():
     ax1.set_xticklabels(res_names, fontsize=7.6)
     ax1.set_ylim(0, 114)
     ax1.set_ylabel("FPGA Resource Utilization (%)")
-    ax1.set_title("(a) KR260 (XCK26) Level 3 Post-Route Utilization @ 250 MHz")
+    ax1.set_title("(a) KR260 (XCK26) Level 3A v3.1 Post-Route Utilization @ 250 MHz")
     ax1.legend(loc="upper right", fontsize=8.0)
 
-    # Panel B: On-Chip Power Breakdown (Level 3: 4.328 W Total @ 250 MHz, WNS = +0.003 ns)
-    # Verified from gemm_system_wrapper_power_routed.rpt: PS8=2.442 W, PL Dynamic=1.573 W, PL Static=0.313 W
-    pwr_vals = [2.442, 1.573, 0.313]
+    # Panel B: On-Chip Power Breakdown (Level 3A v3.1: 4.444 W Total @ 250 MHz, WNS = +0.026 ns)
+    # Verified from gemm_system_wrapper_power_routed.rpt: PS8=2.442 W, PL Dynamic=1.688 W, Device Static=0.314 W
+    pwr_vals = [2.442, 1.688, 0.314]
     pwr_labels = [
-        "PS Quad-Core ARM A53 + DDR\n(2.442 W | 56.4%)",
-        "PL Dual-Engine @ 250 MHz\n(1.573 W | 36.3%)",
-        "Device Static Power\n(0.313 W | 7.2%)"
+        "PS Quad-Core ARM A53 + DDR\n(2.442 W | 55.0%)",
+        "PL Dual-Engine @ 250 MHz\n(1.688 W | 38.0%)",
+        "Device Static Power\n(0.314 W | 7.1%)"
     ]
     pwr_colors = ["#4C72B0", "#DD8452", "#94A3B8"]
 
@@ -501,10 +507,10 @@ def plot_fig5_fpga_resource_and_power():
     )
     ax2.text(
         0, 0,
-        "Total Power\n4.328 W\n(4.45-5.06 tok/J)\nWNS: +0.003ns",
+        "Total Power\n4.444 W\n(4.51-4.92 tok/J)\nWNS: +0.026ns",
         ha="center", va="center", fontsize=8.5, fontweight="bold"
     )
-    ax2.set_title("(b) Level 3 On-Chip Power & Efficiency @ 250 MHz")
+    ax2.set_title("(b) Level 3A v3.1 On-Chip Power & Efficiency @ 250 MHz")
 
     fig.tight_layout()
     save_fig(fig, "fig5_fpga_resource_and_power")
@@ -540,21 +546,9 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
     ps_arr = np.array(ps_arr)
     pl_arr = np.array(pl_arr)
 
-    # Compute stall-corrected clean Decode & Mode 2 Active power directly from raw CSV + JSON
-    dec_samples = [p for p, ph in zip(p_arr, ph_arr) if ph == "m2_decode"]
-    dec_hi = [p for p in dec_samples if p >= 4.8]
-    dec_lo = [p for p in dec_samples if p < 4.8]
-    clean_dec_w = statistics.mean(dec_hi) if dec_hi else 6.511
-    idle_stall_w = statistics.mean(dec_lo) if dec_lo else 4.062
-
+    # Compute clean Decode & Mode 2 Active power directly from raw CSV + JSON (handles both clean & stalled runs)
     m2_pw = rep["mode2_power"]["per_wav"]
-    clean_15_dec_w = statistics.mean([w["decode_power_mean_w"] for w in m2_pw if (w["wall_s"] - w["infer_s"]) <= 0.5])
-    recon_e = 0.0
-    for w in m2_pw:
-        gap = max(0.0, w["wall_s"] - w["infer_s"] - 0.05)
-        recon_e += (w["energy_j"] - gap * idle_stall_w) if gap > 0.5 else w["energy_j"]
-    clean_m2_active_w = recon_e / sum(w["infer_s"] for w in m2_pw)
-
+    has_stalls = any((w["wall_s"] - w["infer_s"]) > 0.5 for w in m2_pw)
     p_sum = next(v for v in rep["summary"].values() if isinstance(v, dict) and "idle" in v)
     idle_w = p_sum["idle"]["mean_w"]
     enc_w = p_sum["m2_encoder"]["mean_w"]
@@ -563,10 +557,35 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
     m2_peak_w = max(p for p, ph in zip(p_arr, ph_arr) if ph.startswith("m2_"))
     s2s_peak_w = p_sum["s2s_stream"]["max_w"]
 
+    if has_stalls:
+        dec_samples = [p for p, ph in zip(p_arr, ph_arr) if ph == "m2_decode"]
+        dec_hi = [p for p in dec_samples if p >= 4.8]
+        dec_lo = [p for p in dec_samples if p < 4.8]
+        clean_dec_w = statistics.mean(dec_hi) if dec_hi else p_sum["m2_decode"]["mean_w"]
+        idle_stall_w = statistics.mean(dec_lo) if dec_lo else 4.062
+        recon_e = 0.0
+        for w in m2_pw:
+            gap = max(0.0, w["wall_s"] - w["infer_s"] - 0.05)
+            recon_e += (w["energy_j"] - gap * idle_stall_w) if gap > 0.5 else w["energy_j"]
+        clean_m2_active_w = recon_e / sum(w["infer_s"] for w in m2_pw)
+        m2_e_per_wav = recon_e / len(m2_pw)
+    else:
+        clean_dec_w = p_sum["m2_decode"]["mean_w"]
+        clean_m2_active_w = p_sum["m2_active"]["mean_w"]
+        m2_e_per_wav = p_sum["m2_active"]["energy_j"] / len(m2_pw)
+
+    m2_dec_tps = statistics.mean(w["tok_per_s"] for w in m2_pw)
+    som_eff = m2_dec_tps / clean_dec_w
+    dyn_eff = m2_dec_tps / max(0.01, clean_dec_w - idle_w)
+    vivado_w = 4.444
+    vivado_tj = 35.3
+    idle_v = p_sum["idle"]["mean_v"]
+    idle_a = p_sum["idle"]["mean_a"]
+
     fig = plt.figure(figsize=(16.0, 8.8))
     gs = gridspec.GridSpec(2, 2, width_ratios=[1.36, 1.0], height_ratios=[1.0, 1.05], hspace=0.38, wspace=0.40)
 
-    # ---------------- Panel (a): Live 18-Min INA260 Power & AMS Die Temperature Trace ----------------
+    # ---------------- Panel (a): Live INA260 Power & AMS Die Temperature Trace ----------------
     ax1 = fig.add_subplot(gs[0, 0])
     # 1-second (10-sample) moving average for clean visualization + faint raw 10 Hz envelope
     win = 10
@@ -579,13 +598,13 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
     ax1.axvspan(t_b_start, t_c_start, color="#FEF3C7", alpha=0.35)
     ax1.axvspan(t_c_start, t_arr[-1], color="#DBEAFE", alpha=0.30)
 
-    ax1.plot(t_arr, p_arr, color="#4C72B0", alpha=0.22, linewidth=0.55, label="INA260 Raw 10 Hz (Peak 7.07 W M2 / 7.46 W S2S)")
+    ax1.plot(t_arr, p_arr, color="#4C72B0", alpha=0.22, linewidth=0.55, label=f"INA260 Raw 10 Hz (Peak {m2_peak_w:.2f} W M2 / {s2s_peak_w:.2f} W S2S)")
     ax1.plot(t_arr, p_smooth, color="#1D4ED8", linewidth=1.25, label="INA260 1s Rolling Avg Power (W)")
-    ax1.axhline(idle_w, color="#475569", linestyle=":", linewidth=1.2, label=f"Idle Baseline: {idle_w:.2f} W (5.03 V / 0.78 A)")
+    ax1.axhline(idle_w, color="#475569", linestyle=":", linewidth=1.2, label=f"Idle Baseline: {idle_w:.2f} W ({idle_v:.2f} V / {idle_a:.2f} A)")
 
     ax1.set_xlim(0, t_arr[-1])
     ax1.set_ylim(3.2, 9.6)
-    ax1.set_xlabel("Elapsed Suite Time (seconds, 11,002 samples @ 10 Hz)")
+    ax1.set_xlabel(f"Elapsed Suite Time (seconds, {len(t_arr):,} samples @ 10 Hz)")
     ax1.set_ylabel("KR260 SOM 5V Rail Power (W)", color="#1D4ED8")
     ax1.tick_params(axis="y", labelcolor="#1D4ED8")
 
@@ -598,8 +617,8 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
     ax1_t.grid(False)
     ax1_t.plot(t_arr, ps_arr, color="#DC2626", linewidth=1.30, label=f"AMS PS Temp (Max {np.nanmax(ps_arr):.1f} °C)")
     ax1_t.plot(t_arr, pl_arr, color="#059669", linewidth=1.30, label=f"AMS PL Temp (Max {np.nanmax(pl_arr):.1f} °C)")
-    ax1_t.axhline(35.0, color="#DC2626", linestyle="--", linewidth=1.0, alpha=0.65, label="Vivado Predicted Tj (35.0 °C)")
-    ax1_t.set_ylim(25.5, 43.0)
+    ax1_t.axhline(vivado_tj, color="#DC2626", linestyle="--", linewidth=1.0, alpha=0.65, label=f"Vivado Predicted Tj ({vivado_tj:.1f} °C)")
+    ax1_t.set_ylim(19.5, 42.0)
     ax1_t.set_ylabel("ZynqMP AMS Die Temp (°C)", color="#B91C1C")
     ax1_t.tick_params(axis="y", labelcolor="#B91C1C")
 
@@ -607,21 +626,21 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
     h1, l1 = ax1.get_legend_handles_labels()
     h2, l2 = ax1_t.get_legend_handles_labels()
     ax1.legend(h1 + h2, l1 + l2, loc="upper center", bbox_to_anchor=(0.5, 0.99), fontsize=7.1, ncol=2, framealpha=0.94)
-    ax1.set_title("(a) Live TI INA260 Board Power & ZynqMP AMS Thermal Stability (18.3-Min Run)")
+    ax1.set_title(f"(a) Live TI INA260 Board Power & ZynqMP AMS Thermal Stability ({t_arr[-1]/60.0:.1f}-Min Run)")
 
     # ---------------- Panel (b): Phase-by-Phase Power Breakdown vs Vivado Estimate ----------------
     ax2 = fig.add_subplot(gs[0, 1])
     p_cats = [
-        "Idle Baseline\n(5.03V / 0.78A)",
-        "Vivado On-Chip\n(Chip-Only Est.)",
+        f"Idle Baseline\n({idle_v:.2f}V / {idle_a:.2f}A)",
+        "Vivado On-Chip\n(v3.1 Chip-Only)",
         "Streaming S2S\n(Pinned 2T+2T)",
         "Mode 2 Encoder\n(16x16 OS + NEON)",
         "Mode 2 Prefill\n(16x16 OS + NEON)",
         "Mode 2 Active\n(20-WAV Clean)",
         "Mode 2 Decode\n(GEMV64 4xHP)"
     ]
-    p_vals = [idle_w, 4.328, s2s_w, enc_w, pre_w, clean_m2_active_w, clean_dec_w]
-    p_peaks = [p_sum["idle"]["max_w"], 4.328, s2s_peak_w, p_sum["m2_encoder"]["max_w"], p_sum["m2_prefill"]["max_w"], m2_peak_w, m2_peak_w]
+    p_vals = [idle_w, vivado_w, s2s_w, enc_w, pre_w, clean_m2_active_w, clean_dec_w]
+    p_peaks = [p_sum["idle"]["max_w"], vivado_w, s2s_peak_w, p_sum["m2_encoder"]["max_w"], p_sum["m2_prefill"]["max_w"], m2_peak_w, m2_peak_w]
     p_cols = ["#94A3B8", "#CBD5E1", "#60A5FA", "#4C72B0", "#55A868", "#F59E0B", "#DD8452"]
 
     y2 = np.arange(len(p_cats))
@@ -656,12 +675,12 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
     ax2.legend(loc="upper right", bbox_to_anchor=(0.99, 0.99), fontsize=7.4, framealpha=0.95)
     ax2.text(
         0.99, 0.85,
-        "Decode Efficiency (19.23 tok/s):\n• Total SOM: 2.95-3.04 tok/s/W\n• Dynamic (dP): 7.39-7.96 tok/s/W\n• Clean Mode 2: 63.2 J/wav",
+        f"Decode Efficiency ({m2_dec_tps:.2f} tok/s):\n• Total SOM: {som_eff:.2f} tok/s/W\n• Dynamic (dP): {dyn_eff:.2f} tok/s/W\n• Clean Mode 2: {m2_e_per_wav:.1f} J/wav",
         transform=ax2.transAxes, ha="right", va="top", fontsize=7.1, fontweight="bold",
         bbox=dict(boxstyle="round,pad=0.28", facecolor="#FFF7ED", edgecolor="#DD8452", alpha=0.95)
     )
 
-    # ---------------- Panel (c): Per-WAV TTFA (Sequential 22.57s vs Unpinned vs Pinned) ----------------
+    # ---------------- Panel (c): Per-WAV TTFA (Sequential vs Unpinned vs Pinned) ----------------
     ax3 = fig.add_subplot(gs[1, 0])
     labels = [short_wav_label(d["wav"]) for d in pspl_data]
     pin_map = {r["wav"]: r for r in rep["streaming_s2s_ttfa"]["per_wav"]}
@@ -671,18 +690,26 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
     pin_ttfa = [pin_map[d["wav"]]["ttfa_s"] for d in pspl_data]
     unp_ttfa = [unp_map[d["wav"]]["ttfa_s"] for d in pspl_data] if unp_map else [0.0] * len(pspl_data)
 
+    seq_mean = statistics.mean(seq_vals)
+    pin_mean = statistics.mean(pin_ttfa)
+    unp_mean = statistics.mean(unp_ttfa) if unp_map else 0.0
+    unp_red = (1.0 - unp_mean / seq_mean) * 100.0 if unp_map else 0.0
+    pin_red = (1.0 - pin_mean / seq_mean) * 100.0
+
     x3 = np.arange(len(labels))
     w3 = 0.27
-    ax3.bar(x3 - w3, seq_vals, w3, label=f"Canonical Sequential 4T->4T (Avg {statistics.mean(seq_vals):.2f} s)", color="#4C72B0", edgecolor="black", linewidth=0.5)
+    ax3.bar(x3 - w3, seq_vals, w3, label=f"Canonical Sequential 4T->4T (Avg {seq_mean:.2f} s)", color="#4C72B0", edgecolor="black", linewidth=0.5)
     if unp_map:
-        ax3.bar(x3, unp_ttfa, w3, label=f"Streaming Unpinned 4T+2T TTFA (Avg {statistics.mean(unp_ttfa):.2f} s, -34.3%)", color="#55A868", edgecolor="black", linewidth=0.5)
-    ax3.bar(x3 + w3, pin_ttfa, w3, label=f"Streaming Pinned 2T+2T TTFA (Avg {statistics.mean(pin_ttfa):.2f} s, -26.6%)", color="#DD8452", edgecolor="black", linewidth=0.5)
+        ax3.bar(x3, unp_ttfa, w3, label=f"Streaming Unpinned 4T+2T TTFA (Avg {unp_mean:.2f} s, -{unp_red:.1f}%)", color="#55A868", edgecolor="black", linewidth=0.5)
+    ax3.bar(x3 + w3, pin_ttfa, w3, label=f"Streaming Pinned 2T+2T TTFA (Avg {pin_mean:.2f} s, -{pin_red:.1f}%)", color="#DD8452", edgecolor="black", linewidth=0.5)
 
     # Highlight top long-response TTFA wins
-    for idx_h, tag in [(5, "-72%"), (17, "-64%"), (1, "-63%")]:
+    for idx_h in [5, 17, 1]:
+        ref_t = unp_ttfa[idx_h] if unp_map else pin_ttfa[idx_h]
+        pct_h = (1.0 - ref_t / seq_vals[idx_h]) * 100.0
         ax3.annotate(
-            tag, xy=(idx_h, unp_ttfa[idx_h] if unp_map else pin_ttfa[idx_h]),
-            xytext=(idx_h, seq_vals[idx_h] + 1.8), ha="center", fontsize=7.5, fontweight="bold", color="#166534",
+            f"-{pct_h:.0f}%", xy=(idx_h, ref_t),
+            xytext=(idx_h, seq_vals[idx_h] + 2.0), ha="center", fontsize=7.5, fontweight="bold", color="#166534",
             arrowprops=dict(arrowstyle="->", color="#166534", lw=0.9)
         )
 
@@ -706,9 +733,9 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
     pin_long = [p for d, p in zip(pspl_data, pin_ttfa) if d["m2"]["tokens"] >= 90]
 
     grp_names = ["All 20 WAVs\n(1,451 tok)", "Multi-Chunk >=2\n(17/20 WAVs)", "Long >=90 tok\n(6/20 WAVs)"]
-    s_grp = [statistics.mean(seq_vals), statistics.mean(seq_multi), statistics.mean(seq_long)]
-    u_grp = [statistics.mean(unp_ttfa), statistics.mean(unp_multi), statistics.mean(unp_long)]
-    p_grp = [statistics.mean(pin_ttfa), statistics.mean(pin_multi), statistics.mean(pin_long)]
+    s_grp = [seq_mean, statistics.mean(seq_multi), statistics.mean(seq_long)]
+    u_grp = [unp_mean, statistics.mean(unp_multi), statistics.mean(unp_long)]
+    p_grp = [pin_mean, statistics.mean(pin_multi), statistics.mean(pin_long)]
 
     xg = np.arange(len(grp_names))
     wg = 0.25
@@ -728,15 +755,20 @@ def plot_fig6_ina260_power_ttfa(pspl_data):
         ax4.annotate(f"{b.get_height():.1f}s\n(-{pct:.0f}%)", xy=(b.get_x() + b.get_width() / 2, b.get_height()),
                      xytext=(0, 2), textcoords="offset points", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#9A3412")
 
+    pin_dec = rep["summary"]["ttfa_summary"]["avg_stream_decode_tok_s"]
+    unp_dec = unpin_rep["summary"]["ttfa_summary"]["avg_stream_decode_tok_s"] if unpin_rep else 5.21
+    pin_wall = rep["summary"]["ttfa_summary"]["avg_stream_wall_s"]
+    unp_wall = unpin_rep["summary"]["ttfa_summary"]["avg_stream_wall_s"] if unpin_rep else 33.75
+
     ax4.set_xticks(xg)
     ax4.set_xticklabels(grp_names, fontsize=8.2)
-    ax4.set_ylim(0, 48.0)
+    ax4.set_ylim(0, max(s_grp) * 1.38)
     ax4.set_ylabel("Mean Latency (seconds)")
     ax4.set_title("(d) TTFA Reduction by Response Length & Core-Pinning Tradeoff")
     ax4.legend(loc="upper left", fontsize=7.2, framealpha=0.95)
     ax4.text(
         0.98, 0.98,
-        "Pin (2T+2T) vs Unpin (4T+2T):\n• Decode: 10.6 vs 5.0 t/s (+2.1x)\n• Wall: 34.8 vs 33.6s (DDR4/L2)\n• Batch winner: Seq 22.6s",
+        f"Pin (2T+2T) vs Unpin (4T+2T):\n• Decode: {pin_dec:.1f} vs {unp_dec:.1f} t/s (+{pin_dec/unp_dec:.1f}x)\n• Wall: {pin_wall:.1f} vs {unp_wall:.1f}s (DDR4/L2)\n• Batch winner: Seq {seq_mean:.1f}s",
         transform=ax4.transAxes, ha="right", va="top", fontsize=7.0,
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#F8FAFC", edgecolor="#64748B", alpha=0.95)
     )

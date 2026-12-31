@@ -1,6 +1,6 @@
 # Numerical & Semantic Accuracy Evaluation: PyTorch FP32 / BF16 (GPU Baseline) vs. KR260 INT8 Hardware Accelerator (20 WAV Queries)
 
-* **Target Hardware Platform:** Xilinx Kria KR260 Robotics Starter Kit (`XCK26-SFVC784-2LV-C`) — **Hybrid Dual-Engine Accelerator (`16×16` OS INT8 GEMM + `64-MAC` Streaming GEMV over `4×HP`)**, upgraded from `PL v6 @ 200 MHz` to **`PL Level 3` (`0x0009_0001 @ 250 MHz`, `4.328 W` on-chip)** and hardened in **`PL Level 3A v3.1` (`0x0009_0002 @ 250 MHz`, `WNS = +0.026 ns`, `77/77` `xsim` PASS)** (`Mode 2: PS + PL`)
+* **Target Hardware Platform:** Xilinx Kria KR260 Robotics Starter Kit (`XCK26-SFVC784-2LV-C`) — **Hybrid Dual-Engine Accelerator (`16×16` OS INT8 GEMM + `64-MAC` Streaming GEMV over `4×HP`)**, upgraded from `PL v6 @ 200 MHz` to `PL Level 3 v3.0` (`0x0009_0001 @ 250 MHz`) and finalized in **`PL Level 3A v3.1` (`0x0009_0002 @ 250 MHz`, `WNS = +0.026 ns`, `4.444 W` on-chip, `77/77` `xsim` PASS)** (`Mode 2: PS + PL`)
 * **Golden Reference Platform:** NVIDIA GPU running Hugging Face `Qwen2AudioForConditionalGeneration` in **FP32 (`torch.float32`)** and **BF16 (`torch.bfloat16`)**
 * **Model:** `tranquangchung/qwen2-audio-dialogue` (32-layer Whisper-large Audio Encoder + Audio Projector + 24-layer Qwen2-0.5B LLM)
 * **Quantization Scheme:** **INT8 P1.5** (SmoothQuant + Symmetric Per-Channel INT8 Weights + Static INT8 Activations `margin = 1.5` + 3-Digit Base-128 INT8 Outlier Fallback `c = 2.0`)
@@ -22,7 +22,7 @@
 | **ROUGE-L F1 (`KR260 INT8` vs. `FP32`)** | `52.03%` | `47.07%` | **`63.58%`** | Free-running autoregressive text overlap |
 | **Word Similarity (`KR260 INT8` vs. `FP32`)** | `49.57%` | `44.05%` | **`62.45%`** | `100.0%` exact match on factual query `11.wav` |
 | **KR260 Hardware Bit-True Match (`PS+PL` vs. `100% PS`)** | **`100.00%`** (`0.00%` WER) | **`100.00%`** (`0.00%` WER) | **`100.00%`** (`0.00%` WER) | Zero hardware-induced deviation across all `1,451` tokens |
-| **KR260 End-to-End Speedup (`Level 3 @ 250 MHz`)** | **`29.40x`** *(v6: `12.60x`)* | **`30.04x`** *(v6: `13.23x`)* | **`27.27x`** *(v6: `10.72x`)* | `6,429.65 s` reduced to **`218.71 s` (`10.94 s/wav`)**, Decode **`19.24–21.88 tok/s`** |
+| **KR260 End-to-End Speedup (`Level 3A v3.1 @ 250 MHz`)** | **`30.23x`** *(v6: `12.60x`)* | **`31.14x`** *(v6: `13.23x`)* | **`27.31x`** *(v6: `10.72x`)* | `6,424.05 s` reduced to **`212.48 s` (`10.62 s/wav`)**, Decode **`20.06–21.85 tok/s`** |
 
 ---
 
@@ -30,30 +30,30 @@
 
 ```text
 =========================================================================================================================================================
-QUANTITATIVE COMPARISON TABLE: PYTORCH FP32 vs. BF16 vs. KR260 INT8 (PS + PL Level 3 @ 250 MHz) ACROSS 20 WAV FILES
+QUANTITATIVE COMPARISON TABLE: PYTORCH FP32 vs. BF16 vs. KR260 INT8 (PS + PL Level 3A v3.1 @ 250 MHz) ACROSS 20 WAV FILES
 =========================================================================================================================================================
-WAV                    | Group            | FP32/INT8 Tok |  TF Top1  TF Top5 |  INT8 SemCos  ROUGE-L  WordSim |  BF16 SemCos  ROUGE-L | Level 3 Speedup
+WAV                    | Group            | FP32/INT8 Tok |  TF Top1  TF Top5 |  INT8 SemCos  ROUGE-L  WordSim |  BF16 SemCos  ROUGE-L | v3.1 Speedup
 ---------------------------------------------------------------------------------------------------------------------------------------------------------
-01.wav                 | Original (01-14) |       91 / 86 |   87.06%  100.00% |       77.88%   50.00%   41.33% |       78.66%   46.06% |          27.24x
-02.wav                 | Original (01-14) |       90 / 98 |   93.81%  100.00% |       95.23%   68.71%   68.32% |       93.58%   63.09% |          26.65x
-03.wav                 | Original (01-14) |       85 / 64 |   93.65%  100.00% |       43.50%   43.94%   41.27% |      100.00%  100.00% |          30.37x
-04.wav                 | Original (01-14) |      100 / 69 |   89.71%  100.00% |       76.57%   25.85%   25.35% |      100.00%  100.00% |          31.04x
-05.wav                 | Original (01-14) |       57 / 63 |   95.16%  100.00% |       91.18%   40.00%   39.22% |       95.22%   71.15% |          30.33x
-06.wav                 | Original (01-14) |      99 / 134 |   88.64%   99.24% |       94.19%   44.22%   40.61% |       95.75%   71.86% |          26.94x
-07.wav                 | Original (01-14) |       77 / 67 |   90.91%  100.00% |       89.13%   30.00%   28.57% |       97.31%   86.96% |          32.40x
-08.wav                 | Original (01-14) |       74 / 76 |   89.33%   98.67% |       94.47%   45.31%   39.68% |       88.11%   51.57% |          30.83x
-09.wav                 | Original (01-14) |       62 / 75 |   93.24%  100.00% |       89.44%   35.59%   33.90% |       94.77%   61.79% |          29.00x
-10.wav                 | Original (01-14) |      112 / 96 |   86.32%  100.00% |       95.79%   46.86%   45.09% |       76.29%   25.29% |          29.15x
-11.wav                 | Original (01-14) |       10 / 10 |  100.00%  100.00% |      100.00%  100.00%  100.00% |      100.00%  100.00% |          37.08x
-12.wav                 | Original (01-14) |       38 / 59 |   84.48%  100.00% |       48.31%   41.56%   37.84% |      100.00%  100.00% |          31.76x
-13.wav                 | Original (01-14) |       24 / 25 |   75.00%  100.00% |       81.63%   64.29%   57.14% |      100.00%  100.00% |          36.50x
-14.wav                 | Original (01-14) |       82 / 97 |   85.11%   98.94% |       52.84%   22.70%   18.44% |       95.95%   63.57% |          30.32x
-15_voiceassistant.wav  | OOD New (15-20)  |       57 / 62 |   96.72%  100.00% |       99.29%   91.43%   91.26% |       96.67%   88.66% |          27.27x
-16_voiceassistant.wav  | OOD New (15-20)  |       46 / 46 |   95.56%  100.00% |       89.39%   60.00%   56.41% |       99.98%   97.50% |          29.46x
-17_voiceassistant.wav  | OOD New (15-20)  |       46 / 46 |   97.78%  100.00% |       96.53%   97.50%   97.37% |      100.00%  100.00% |          30.15x
-18_alpacaaudio.wav     | OOD New (15-20)  |     158 / 127 |   93.65%  100.00% |       87.25%   30.09%   26.79% |       83.29%   29.96% |          22.81x
-19_alpacaaudio.wav     | OOD New (15-20)  |     122 / 117 |   93.97%  100.00% |       97.17%   75.36%   75.73% |       99.61%   96.26% |          24.32x
-20_alpacaaudio.wav     | OOD New (15-20)  |       36 / 34 |   81.82%  100.00% |       79.77%   27.12%   27.12% |       99.84%   92.54% |          32.70x
+01.wav                 | Original (01-14) |       91 / 86 |   87.06%  100.00% |       77.88%   50.00%   41.33% |       78.66%   46.06% |          31.42x
+02.wav                 | Original (01-14) |       90 / 98 |   93.81%  100.00% |       95.23%   68.71%   68.32% |       93.58%   63.09% |          29.71x
+03.wav                 | Original (01-14) |       85 / 64 |   93.65%  100.00% |       43.50%   43.94%   41.27% |      100.00%  100.00% |          30.77x
+04.wav                 | Original (01-14) |      100 / 69 |   89.71%  100.00% |       76.57%   25.85%   25.35% |      100.00%  100.00% |          31.38x
+05.wav                 | Original (01-14) |       57 / 63 |   95.16%  100.00% |       91.18%   40.00%   39.22% |       95.22%   71.15% |          30.78x
+06.wav                 | Original (01-14) |      99 / 134 |   88.64%   99.24% |       94.19%   44.22%   40.61% |       95.75%   71.86% |          27.86x
+07.wav                 | Original (01-14) |       77 / 67 |   90.91%  100.00% |       89.13%   30.00%   28.57% |       97.31%   86.96% |          32.49x
+08.wav                 | Original (01-14) |       74 / 76 |   89.33%   98.67% |       94.47%   45.31%   39.68% |       88.11%   51.57% |          31.25x
+09.wav                 | Original (01-14) |       62 / 75 |   93.24%  100.00% |       89.44%   35.59%   33.90% |       94.77%   61.79% |          30.48x
+10.wav                 | Original (01-14) |      112 / 96 |   86.32%  100.00% |       95.79%   46.86%   45.09% |       76.29%   25.29% |          30.05x
+11.wav                 | Original (01-14) |       10 / 10 |  100.00%  100.00% |      100.00%  100.00%  100.00% |      100.00%  100.00% |          37.15x
+12.wav                 | Original (01-14) |       38 / 59 |   84.48%  100.00% |       48.31%   41.56%   37.84% |      100.00%  100.00% |          32.59x
+13.wav                 | Original (01-14) |       24 / 25 |   75.00%  100.00% |       81.63%   64.29%   57.14% |      100.00%  100.00% |          36.44x
+14.wav                 | Original (01-14) |       82 / 97 |   85.11%   98.94% |       52.84%   22.70%   18.44% |       95.95%   63.57% |          30.43x
+15_voiceassistant.wav  | OOD New (15-20)  |       57 / 62 |   96.72%  100.00% |       99.29%   91.43%   91.26% |       96.67%   88.66% |          27.24x
+16_voiceassistant.wav  | OOD New (15-20)  |       46 / 46 |   95.56%  100.00% |       89.39%   60.00%   56.41% |       99.98%   97.50% |          29.80x
+17_voiceassistant.wav  | OOD New (15-20)  |       46 / 46 |   97.78%  100.00% |       96.53%   97.50%   97.37% |      100.00%  100.00% |          30.25x
+18_alpacaaudio.wav     | OOD New (15-20)  |     158 / 127 |   93.65%  100.00% |       87.25%   30.09%   26.79% |       83.29%   29.96% |          22.73x
+19_alpacaaudio.wav     | OOD New (15-20)  |     122 / 117 |   93.97%  100.00% |       97.17%   75.36%   75.73% |       99.61%   96.26% |          24.34x
+20_alpacaaudio.wav     | OOD New (15-20)  |       36 / 34 |   81.82%  100.00% |       79.77%   27.12%   27.12% |       99.84%   92.54% |          32.67x
 ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 ========================================================================================================================
@@ -245,6 +245,6 @@ Combined with [`BENCHMARK_20WAVS_EVALUATION.md`](BENCHMARK_20WAVS_EVALUATION.md)
 1. **Tier 1 — Quantization Fidelity (`INT8 P1.5` vs. `FP32` on 50 Clips & 150 Audio Quiz Queries):**
    * `91.96%` Top-1 Agreement, `KL = 0.02481`, and `71.3%` (`107/150`) Audio Quiz accuracy (matching GPU `BF16` `71.3%` and statistically equivalent to GPU `FP32` `74.0%`, `p = 0.344`).
 2. **Tier 2 — Hardware & Embedded Runtime (`Mode 2: PS + PL` vs. `Mode 1: 100% PS` across 20 WAVs):**
-   * **`100.00%` Bit-True (`0.00%` WER)** across all `1,451 / 1,451` tokens across every milestone (`PL v6 → Level 1 → Level 2 → Level 3`). At **`Level 3` (`0x0009_0001 @ 250 MHz`)**, the accelerator achieves **`29.40x`** end-to-end speedup (`6,429.65 s → 218.71 s`; **`37.08x`** peak on `11.wav`), **`19.24–21.88 tok/s`** decode (`4.45–5.06 tok/J` chip-only; `2.95–3.04 tok/s/W` full 5V SOM measured via `TI INA260`), `Xfer = 0.21 s/wav`, and **`22.57 s/wav`** full Speech-to-Speech latency (`5.85 s` on `11.wav`; `-34.3%` to `-71.7%` `TTFA` in Streaming S2S mode).
+   * **`100.00%` Bit-True (`0.00%` WER)** across all `1,451 / 1,451` tokens across every milestone (`PL v6 → Level 1 → Level 2 → Level 3 → Level 3A v3.1`). At **`Level 3A v3.1` (`0x0009_0002 @ 250 MHz`)**, the accelerator achieves **`30.23x`** end-to-end speedup (`6,424.05 s → 212.48 s`, `10.62 s/wav`, peak **`37.15x`** on `11.wav`), **`20.06–21.85 tok/s`** decode (`4.51–4.92 tok/J` chip-only; `3.13–3.19 tok/s/W` full 5V SOM / `7.82–8.21 tok/s/W` dynamic `ΔP` measured via `TI INA260`), `Xfer = 0.18 s/wav`, and **`22.30 s/wav`** full Sequential S2S latency (`5.92 s` on `11.wav`; `-34.9%` Unpinned `14.51 s` / `-29.0%` Pinned `15.82 s` `TTFA` vs. Sequential in Streaming S2S mode).
 3. **Tier 3 — Direct Hardware-to-GPU Comparison (`KR260 INT8 Hardware Output` vs. `PyTorch FP32 GPU` on 20 WAVs):**
    * **`90.69%` Teacher-Forced Top-1** (`93.90%` OOD), **`99.79%` Top-5** (`100.00%` on `17/20` WAVs and `6/6` OOD WAVs), and **`83.98%` Semantic Cosine Similarity** (`91.57%` OOD), demonstrating GPU-grade spoken-dialogue accuracy on an edge Zynq UltraScale+ MPSoC.
