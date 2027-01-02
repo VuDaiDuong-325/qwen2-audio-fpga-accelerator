@@ -1,5 +1,7 @@
 # Qwen2-Audio Dialogue FPGA Accelerator (Xilinx Kria KR260)
 
+> **MM2S patch for v3.1, HW_VERSION `0x0009_0003`.** Read errors from the shared DataMover and B0–B3 set CTRL[3] at offset `0x2C`. Discard the entire output on ERR. Wait for BUSY to clear before buffer reuse. If the software timeout expires, keep buffers reserved until the DMA subsystem is safely quiesced. No hardware watchdog. Historical measurements below predate this patch. Rebuild the bitstream and use the matching driver before deployment.
+
 An **End-to-End Speech-to-Speech Hardware/Software Co-Design** accelerating the multimodal **Qwen2-Audio Dialogue** model (32-layer Whisper-large Audio Encoder + Audio Projector + 24-layer Qwen2-0.5B LLM + Neural Piper TTS) on the **AMD/Xilinx Kria KR260 (Zynq UltraScale+ MPSoC)** platform.
 
 ---

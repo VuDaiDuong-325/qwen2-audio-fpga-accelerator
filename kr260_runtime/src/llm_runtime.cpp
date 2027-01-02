@@ -507,6 +507,7 @@ struct NpuBackend : Backend {
         if (const char *em = getenv("RT_PL_MHZ")) { double v = atof(em); if (v >= 50.0 && v <= 500.0) pl_clk_mhz = v; }
         fprintf(stderr, "[npu] hw_version 0x%08x -> %s @ %.0f MHz (gemv64=%d, packed_B=%d, hw_requant=%d, perf_cnt=%d)\n",
                 hw_ver,
+                (hw_ver >= 0x00090003u) ? "Level 3A (v9.3 MM2S)" :
                 (hw_ver >= NPU_HW_VER_TIER3_1) ? "Level 3A (v9.2)" : (tier3_hw ? "Level 3A (v9.1)" : (tier2_hw ? "Level 2 Opt2B (v8.1)" : (tier1_hw ? "Tier 1 (v7.1)" : "legacy (v6)"))),
                 pl_clk_mhz, (int)use_gemv64, (int)use_packed_b, (int)use_hw_requant, (int)tier1_hw);
         fflush(stderr);
@@ -652,6 +653,10 @@ struct NpuBackend : Backend {
         // Chong lap (overlap): trong luc PL dang tinh GEMM hien tai, CPU nap san trong so GEMM encoder ke tiep vao slot ping-pong kia
         // Luu y: 0x2C (NPU_REG_CTRL) la thanh ghi clear-on-read doi voi done_sticky -> luu ket qua doc vao `st` de khong mat bit DONE.
         uint32_t st = 0;
+        // Read CTRL once per poll. ERR can arrive before DMA has drained.
+        auto completed = [](uint32_t ctrl) {
+            return !(ctrl & NPU_ST_BUSY) && (ctrl & (NPU_ST_DONE | NPU_ST_ERR));
+        };
         double t_ov_dur = 0.0; bool ov_overflow = false;
         if (overlap_g && overlap_slot >= 0 && dyn_owner[overlap_slot] != overlap_g) {
             double tov = now_s();
@@ -661,16 +666,22 @@ struct NpuBackend : Backend {
             dyn_owner[overlap_slot] = overlap_g;
             t_ov_dur = now_s() - tov;
             st = regs[NPU_REG_CTRL];
-            if (st & (NPU_ST_DONE | NPU_ST_ERR)) ov_overflow = true;
+            if (completed(st)) ov_overflow = true;
         }
-        while (!(st & (NPU_ST_DONE | NPU_ST_ERR))) {
+        while (!completed(st)) {
             st = regs[NPU_REG_CTRL];
-            if (st & (NPU_ST_DONE | NPU_ST_ERR)) break;
-            if (now_s() - t0 > 10.0) { fprintf(stderr, "[npu] TIMEOUT st=0x%x\n", st); return -2; }
+            if (completed(st)) break;
+            if (now_s() - t0 > 10.0) { fprintf(stderr, "[npu] TIMEOUT st=0x%x, check DMA before reusing buffers\n", st); return -2; }
             if (poll_us > 0) usleep((useconds_t)poll_us);
             else Pool::relax();
         }
         npu_dsb_sy();
+        if (st & NPU_ST_ERR) {
+            fprintf(stderr, "[npu] ERR (cfg khong hop le hoac MM2S/S2MM DMA SLVERR/DECERR/INTERR) st=0x%x M=%d N=%d K=%d kdim=%u flg=0x%x mode=%u, discard C\n",
+                    st, M, N, K, kdim, flags_reg, out_mode);
+            fflush(stderr);
+            return -1;
+        }
         double dt_run = now_s() - t0;
         if (tier1_hw) {
             uint32_t cb = regs[NPU_REG_PERF_BUSY];
@@ -706,12 +717,6 @@ struct NpuBackend : Backend {
             }
         }
         npu_cache_flush_inv(out_va, out_bytes);
-        if (st & NPU_ST_ERR) {
-            fprintf(stderr, "[npu] ERR (cfg khong hop le hoac S2MM DMA SLVERR/DECERR/INTERR) st=0x%x M=%d N=%d K=%d kdim=%u flg=0x%x mode=%u\n",
-                    st, M, N, K, kdim, flags_reg, out_mode);
-            fflush(stderr);
-            return -1;
-        }
         return 0;
 #endif
     }

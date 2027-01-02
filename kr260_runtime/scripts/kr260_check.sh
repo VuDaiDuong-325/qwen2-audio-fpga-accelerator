@@ -14,7 +14,7 @@
 #   YES=1 (tra loi 'y' cho moi cau xac nhan)   PL_LOADED=1 (da biet bitstream NPU dang nap)   ARCHIVE=<thu muc luu tru>
 # AN TOAN (board dung chung):
 #   * Khong sua boot args / device-tree / kernel. Bo nho NPU xin tu CMA heap (khong dung 0x70000000).
-#   * Moi buoc cham thanh ghi PL (0xA0000000) deu doi xac nhan bitstream da nap + doc VERSION == 0x00090002 (hoac EXPECT_VERSION) truoc.
+#   * Moi buoc cham thanh ghi PL (0xA0000000) deu doi xac nhan bitstream da nap + doc VERSION == 0x00090003 (hoac EXPECT_VERSION) truoc.
 #   * Buoc 'bit' THAY THE thiet ke PL hien tai: hoi xac nhan, in ra ai dang dang nhap.
 #   * Chi dung binary build bang -DNPU_DMAHEAP (script tu kiem tra, tu bien dich lai neu thieu).
 # Log tung buoc: ./logs/<buoc>.log
@@ -28,7 +28,7 @@ REPEAT=${REPEAT:-3}
 DDRMB=${DDRMB:-32}           # kich thuoc buffer CMA moi lan chay (MB): nho hon -> de xin hon khi CMA phan manh; moi case (ke ca manh lm_head 16384 cot) < 20 MB
 MAXDDR=${MAXDDR:-30}         # bo qua case can > 30 MB
 SPLITN=${SPLITN:-16384}      # chia lm_head theo cot
-EXPECT_VERSION=${EXPECT_VERSION:-0x00090002}    # Level 3A v3.1 RTL @ 250 MHz (override EXPECT_VERSION=0x00090001 / 0x00080001 / 0x00070001 / 0x00060001 cho ban cu)
+EXPECT_VERSION=${EXPECT_VERSION:-0x00090003}    # Level 3A v3.1 RTL @ 250 MHz (override EXPECT_VERSION=0x00090002 / 0x00090001 / 0x00080001 / 0x00070001 / 0x00060001 cho ban cu)
 if [ -z "$PKG" ]; then
   for c in ../pkg_v1/vectors ./pkg_v1/vectors ../vectors ./vectors; do [ -f "$c/INDEX.json" ] && PKG=$c && break; done
 fi
